@@ -1,0 +1,68 @@
+////////////////////////////////////////////////////////////////////////
+//
+// CMesh: Mesh topology with concentration and express links along the
+//         edge of the network
+//
+////////////////////////////////////////////////////////////////////////
+//
+// RCS Information:
+//  $Author: jbalfour $
+//  $Date: 2007/06/26 22:49:23 $
+//  $Id$
+// 
+////////////////////////////////////////////////////////////////////////
+#ifndef _CMESH_HPP_
+#define _CMESH_HPP_
+
+#include "network.hpp"
+#include "routefunc.hpp"
+
+class CMesh : public Network {
+public:
+  CMesh( const Configuration &config, const string & name );
+  int GetN() const;
+  int GetK() const;
+
+  static int NodeToRouter( int address ) ;
+  static int NodeToPort( int address ) ;
+
+  static void RegisterRoutingFunctions() ;
+
+private:
+
+  static int _cX ;
+  static int _cY ;
+
+  static int _memo_NodeShiftX ;
+  static int _memo_NodeShiftY ;
+  static int _memo_PortShiftY ;
+
+  void _ComputeSize( const Configuration &config );
+  void _BuildNet( const Configuration& config );
+
+  int _k ;
+  int _n ;
+  int _c ;
+  int _xcount;
+  int _ycount;
+  int _xrouter;
+  int _yrouter;
+  bool _express_channels;
+};
+
+//
+// Routing Functions
+//
+void xy_yx_cmesh( const Router *r, const Flit *f, int in_channel, 
+		  OutputSet *outputs, bool inject ) ;
+
+void xy_yx_no_express_cmesh( const Router *r, const Flit *f, int in_channel, 
+			     OutputSet *outputs, bool inject ) ;
+
+void dor_cmesh( const Router *r, const Flit *f, int in_channel, 
+		OutputSet *outputs, bool inject ) ;
+
+void dor_no_express_cmesh( const Router *r, const Flit *f, int in_channel, 
+			   OutputSet *outputs, bool inject ) ;
+
+#endif

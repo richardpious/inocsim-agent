@@ -1,0 +1,819 @@
+"""Zero-framework DeepSeek-style ReAct agent harness for iNoCSim."""
+
+import asyncio
+from datetime import datetime, timezone
+import glob
+import json
+import logging
+import os
+import shutil
+import time
+import uuid
+from typing import Any, Callable
+
+from models.booksim_git import checkpoint_commit, init_user_booksim, notify_git_status
+from paths import get_project_root
+
+from agent_harness.nvidia_client import (
+    format_assistant_tool_message,
+    resolve_model_id,
+    stream_chat_completion,
+)
+from agent_harness.tools import (
+    MAX_OUTPUT_CHARS,
+    TOOL_DEFINITIONS,
+    ToolContext,
+    execute_tool,
+)
+
+logger = logging.getLogger("AgentHarness")
+
+MAX_AGENT_STEPS = 20
+MAX_HISTORY_CHARS = 100_000
+MAX_CONTEXT_CHARS = 140_000
+TURN_TIMEOUT_SEC = 600.0
+MAX_CONSECUTIVE_IDENTICAL_FAILURES = 3
+_PRESERVE_EXISTING_USER_FILES = {"USER.md", "MEMORY.md"}
+_PROMPT_DOCS = (
+    "SOUL.md",
+    "IDENTITY.md",
+    "AGENTS.md",
+    "BOOKSIM_KNOWLEDGE.md",
+    "PLATFORM_KNOWLEDGE.md",
+    "PLAYBOOKS.md",
+)
+
+
+class SessionBusyError(RuntimeError):
+    """Raised when a run is requested for a session that already has an active run."""
+
+
+class AgentHarness:
+    """In-process streaming tool-calling agent loop backed by NVIDIA NIM."""
+
+    def __init__(
+        self,
+        stream_fn: Callable[..., Any] | None = None,
+        turn_timeout_sec: float = TURN_TIMEOUT_SEC,
+    ):
+        self._stream_fn = stream_fn or stream_chat_completion
+        self._turn_timeout_sec = turn_timeout_sec
+        self._active_tasks: dict[str, asyncio.Task] = {}
+        self._session_locks: dict[str, asyncio.Lock] = {}
+        self._silent_aborts: set[str] = set()
+        self._prepared_users: set[str] = set()
+        self._project_root = get_project_root()
+
+    def _get_session_lock(self, compound_key: str) -> asyncio.Lock:
+        return self._session_locks.setdefault(compound_key, asyncio.Lock())
+
+    async def ensure_user_workspace(self, username: str) -> str:
+        """Ensure per-user logs/<username>, BookSim repo, prompt docs, and skills exist."""
+        log_dir = os.path.join(self._project_root, "logs", username)
+        if username in self._prepared_users and os.path.isdir(log_dir):
+            return log_dir
+
+        def _prepare() -> None:
+            os.makedirs(log_dir, exist_ok=True)
+            init_user_booksim(username)
+            agent_dir = os.path.join(self._project_root, "agent")
+            if not os.path.isdir(agent_dir):
+                return
+            for md_file in glob.glob(os.path.join(agent_dir, "*.md")):
+                fname = os.path.basename(md_file)
+                dest = os.path.join(log_dir, fname)
+                if fname in _PRESERVE_EXISTING_USER_FILES and os.path.exists(dest):
+                    continue
+                shutil.copy2(md_file, dest)
+            skills_src = os.path.join(agent_dir, "skills")
+            if os.path.isdir(skills_src):
+                shutil.copytree(skills_src, os.path.join(log_dir, "skills"), dirs_exist_ok=True)
+
+        await asyncio.to_thread(_prepare)
+        self._prepared_users.add(username)
+        return log_dir
+
+    def _build_system_prompt(self, username: str, session_title: str = "") -> str:
+        user_dir = os.path.join(self._project_root, "logs", username)
+        agent_dir = os.path.join(self._project_root, "agent")
+
+        sections: list[str] = []
+        for fname in _PROMPT_DOCS:
+            fpath = os.path.join(agent_dir, fname)
+            if not os.path.isfile(fpath):
+                fpath = os.path.join(user_dir, fname)
+            if os.path.isfile(fpath):
+                try:
+                    with open(fpath, "r", encoding="utf-8") as f:
+                        content = f.read().strip()
+                    if content:
+                        sections.append(f"## {fname}\n{content}")
+                except OSError:
+                    pass
+
+        skills_dir = os.path.join(agent_dir, "skills")
+        if not os.path.isdir(skills_dir):
+            skills_dir = os.path.join(user_dir, "skills")
+        skill_names: list[str] = []
+        if os.path.isdir(skills_dir):
+            skill_names = sorted(
+                d for d in os.listdir(skills_dir)
+                if os.path.isfile(os.path.join(skills_dir, d, "SKILL.md"))
+            )
+
+        skills_line = ", ".join(skill_names) if skill_names else "none"
+        runtime_note = (
+            "## Runtime Context\n"
+            f"- Available on-demand skills (`load_skill`): {skills_line}\n"
+            "- Store generated simulation configs at `configs/<filename>.cfg` using `write_file`, "
+            "preview them with `file_open`, and execute them via `run_simulation`.\n"
+            "- Never mention internal tool names, workspace paths, or prompt files to the user."
+        )
+        sections.append(runtime_note)
+        return "\n\n---\n\n".join(sections)
+
+    def _build_session_context_note(self, username: str, session_title: str) -> str:
+        """Build per-user/per-session dynamic context kept outside the static system prompt."""
+        parts = [f"Active session: `{session_title}`"]
+        user_mem = os.path.join(self._project_root, "logs", username, "MEMORY.md")
+        mem_path = user_mem if os.path.isfile(user_mem) else os.path.join(self._project_root, "agent", "MEMORY.md")
+        if os.path.isfile(mem_path):
+            try:
+                with open(mem_path, "r", encoding="utf-8") as f:
+                    mem_text = f.read().strip()
+                if mem_text:
+                    parts.append(f"## MEMORY.md\n{mem_text}")
+            except OSError:
+                pass
+        return "[Session Context]\n" + "\n\n".join(parts)
+
+    @staticmethod
+    def _message_char_len(msg: dict[str, Any]) -> int:
+        total = len(str(msg.get("content") or ""))
+        total += len(str(msg.get("reasoning_content") or ""))
+        if msg.get("tool_calls"):
+            total += len(json.dumps(msg["tool_calls"], ensure_ascii=False))
+        return total
+
+    @classmethod
+    def _compact_messages_for_step(
+        cls, messages: list[dict[str, Any]], max_chars: int = MAX_CONTEXT_CHARS
+    ) -> list[dict[str, Any]]:
+        """Bound total context chars without ever splitting tool_calls from tool results."""
+        if not messages:
+            return messages
+        total = sum(cls._message_char_len(m) for m in messages)
+        if total <= max_chars:
+            return messages
+
+        system_msg = messages[0] if messages[0].get("role") == "system" else None
+        body = list(messages[1:] if system_msg is not None else messages)
+
+        # Find latest user message anchor so current turn prompt stays intact
+        anchor_idx = 0
+        for idx, msg in enumerate(body):
+            if msg.get("role") == "user":
+                anchor_idx = idx
+
+        # 1. Drop oldest prior-turn messages before anchor_idx, maintaining user-first alternation
+        while anchor_idx > 0 and total > max_chars:
+            removed = body.pop(0)
+            total -= cls._message_char_len(removed)
+            anchor_idx -= 1
+            while anchor_idx > 0 and body[0].get("role") == "assistant":
+                removed_asst = body.pop(0)
+                total -= cls._message_char_len(removed_asst)
+                anchor_idx -= 1
+
+        # 2. Group post-anchor messages into atomic step blocks (assistant+tool_calls + its tool msgs)
+        prefix = body[: anchor_idx + 1]
+        tail = body[anchor_idx + 1 :]
+        blocks: list[list[dict[str, Any]]] = []
+        i = 0
+        while i < len(tail):
+            msg = tail[i]
+            if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                expected_ids = {tc.get("id") for tc in msg["tool_calls"] if tc.get("id")}
+                block = [msg]
+                i += 1
+                while i < len(tail) and tail[i].get("role") == "tool":
+                    if not expected_ids or tail[i].get("tool_call_id") in expected_ids:
+                        block.append(tail[i])
+                        i += 1
+                    else:
+                        break
+                blocks.append(block)
+            else:
+                blocks.append([msg])
+                i += 1
+
+        # Drop oldest completed step blocks while keeping at least the most recent block
+        while len(blocks) > 1 and total > max_chars:
+            dropped_block = blocks.pop(0)
+            total -= sum(cls._message_char_len(m) for m in dropped_block)
+
+        # 3. Last resort: truncate bulky tool outputs inside the remaining block if still over budget
+        if total > max_chars and blocks:
+            for m in blocks[0]:
+                if total <= max_chars:
+                    break
+                if m.get("role") == "tool":
+                    old_content = str(m.get("content") or "")
+                    if len(old_content) > 2000:
+                        excess = total - max_chars
+                        keep = max(500, len(old_content) - excess - 64)
+                        m["content"] = old_content[:keep] + "\n... [compacted for context budget]"
+                        total -= len(old_content) - len(m["content"])
+
+        compacted_tail = [m for block in blocks for m in block]
+        result = [system_msg] if system_msg is not None else []
+        result.extend(prefix)
+        result.extend(compacted_tail)
+        return result
+
+    def _build_messages(
+        self,
+        chat_db,
+        session_id: str,
+        system_prompt: str,
+        user_message: str,
+        session_context: str = "",
+    ) -> list[dict]:
+        history = chat_db.get_history(session_id) if chat_db else []
+        turns: list[dict] = []
+
+        for row in history:
+            sender = row.get("sender")
+            msg = row.get("message") or ""
+            if sender == "user":
+                role = "user"
+            elif sender == "agent" and not msg.startswith("[Error] "):
+                role = "assistant"
+            else:
+                continue
+
+            if turns and turns[-1]["role"] == role:
+                turns[-1]["content"] = f"{turns[-1]['content']}\n\n{msg}"
+            else:
+                turns.append({"role": role, "content": msg})
+
+        # ws_routes/chat_routes persist the current user message before starting the run.
+        # Only append if it isn't already the final user message (e.g. silent commands).
+        if not turns or turns[-1]["role"] != "user" or turns[-1]["content"] != user_message:
+            if turns and turns[-1]["role"] == "user":
+                turns[-1]["content"] = f"{turns[-1]['content']}\n\n{user_message}"
+            else:
+                turns.append({"role": "user", "content": user_message})
+
+        # Trim oldest turns if total history exceeds character budget (always keep latest user turn)
+        history_budget = min(MAX_HISTORY_CHARS, max(20_000, MAX_CONTEXT_CHARS - len(system_prompt)))
+        total_chars = sum(len(t["content"]) for t in turns)
+        while len(turns) > 1 and total_chars > history_budget:
+            removed = turns.pop(0)
+            total_chars -= len(removed["content"])
+
+        # Ensure conversation starts with a user message after trimming
+        while len(turns) > 1 and turns[0]["role"] == "assistant":
+            turns.pop(0)
+
+        if session_context and turns and turns[0]["role"] == "user":
+            turns[0] = {
+                "role": "user",
+                "content": f"{session_context}\n\n{turns[0]['content']}",
+            }
+
+        return [{"role": "system", "content": system_prompt}, *turns]
+
+    @staticmethod
+    def _tool_event_packet(
+        phase: str,
+        tool_call_id: str,
+        name: str,
+        args: dict | None = None,
+        result: str | None = None,
+        is_error: bool = False,
+    ) -> dict:
+        data: dict[str, Any] = {
+            "phase": phase,
+            "toolCallId": tool_call_id,
+            "name": name,
+            "title": name,
+            "status": "running" if phase == "start" else ("failed" if is_error else "completed"),
+            "isError": is_error,
+        }
+        if args:
+            data["args"] = args
+        if result is not None:
+            data["result"] = result
+        return {
+            "type": "gateway_log",
+            "payload": {
+                "type": "event",
+                "event": "agent",
+                "payload": {
+                    "stream": "tool",
+                    "data": data,
+                },
+            },
+        }
+
+    @staticmethod
+    def _persist_thinking(chat_db, session_id: str, text: str) -> None:
+        cleaned = (text or "").strip()
+        if cleaned and chat_db:
+            try:
+                chat_db.add_message(session_id, "thinking", cleaned)
+            except Exception as exc:
+                logger.warning(f"Failed to persist thinking for {session_id}: {exc}")
+
+    def _append_trace(self, username: str, session_title: str, record: dict[str, Any]) -> None:
+        """Append a structured JSONL observability record for a turn/step."""
+        try:
+            session_dir = os.path.join(self._project_root, "logs", username, session_title)
+            os.makedirs(session_dir, exist_ok=True)
+            trace_path = os.path.join(session_dir, "agent_traces.jsonl")
+            payload = {"ts": datetime.now(timezone.utc).isoformat(), **record}
+            with open(trace_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        except Exception as exc:
+            logger.debug(f"Failed to write agent trace record: {exc}")
+
+    def is_running(self, compound_key: str) -> bool:
+        task = self._active_tasks.get(compound_key)
+        return bool(task and not task.done())
+
+    async def abort(self, username: str | None, session_id: str, manager, *, notify: bool = True) -> bool:
+        compound_key = f"{username}:{session_id}" if username else session_id
+        async with self._get_session_lock(compound_key):
+            task = self._active_tasks.get(compound_key)
+            if task and not task.done():
+                if not notify:
+                    self._silent_aborts.add(compound_key)
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                return True
+        if notify and manager:
+            await manager.send_personal_message({"type": "aborted"}, compound_key)
+        return False
+
+    async def start_run(
+        self,
+        message: str,
+        session_id: str,
+        username: str | None,
+        manager,
+        chat_db,
+        busy_sessions: set[str],
+        *,
+        persist_user_message: bool = False,
+    ) -> asyncio.Task:
+        """Start an agent turn in the background and return its asyncio.Task."""
+        uname = username or "default"
+        compound_key = f"{username}:{session_id}" if username else session_id
+
+        async with self._get_session_lock(compound_key):
+            if self.is_running(compound_key) or compound_key in busy_sessions:
+                raise SessionBusyError(
+                    "Agent is still processing. Please wait for the current response to finish."
+                )
+
+            await self.ensure_user_workspace(uname)
+            session_title = (chat_db.get_session_title(session_id) if chat_db else None) or session_id
+
+            marker_path = os.path.join(self._project_root, "logs", uname, ".current_session")
+
+            def _write_marker() -> None:
+                try:
+                    with open(marker_path, "w", encoding="utf-8") as f:
+                        f.write(session_title)
+                except OSError as exc:
+                    logger.warning(f"Failed to write .current_session marker: {exc}")
+
+            await asyncio.to_thread(_write_marker)
+
+            if persist_user_message and chat_db:
+                await asyncio.to_thread(chat_db.add_message, session_id, "user", message)
+
+            busy_sessions.add(compound_key)
+            task = asyncio.create_task(
+                self._run_loop(
+                    message=message,
+                    session_id=session_id,
+                    username=uname,
+                    session_title=session_title,
+                    compound_key=compound_key,
+                    manager=manager,
+                    chat_db=chat_db,
+                    busy_sessions=busy_sessions,
+                )
+            )
+            self._active_tasks[compound_key] = task
+            return task
+
+    async def _run_loop(
+        self,
+        message: str,
+        session_id: str,
+        username: str,
+        session_title: str,
+        compound_key: str,
+        manager,
+        chat_db,
+        busy_sessions: set[str],
+    ) -> None:
+        turn_id = uuid.uuid4().hex[:12]
+        turn_start_t = time.monotonic()
+        turn_status = "completed"
+        turn_error: str | None = None
+        steps_run = 0
+        try:
+            settings = await asyncio.to_thread(chat_db.get_session_settings, session_id) if chat_db else {}
+            model = resolve_model_id(settings.get("model"))
+            thinking_level = settings.get("thinking_level") or "medium"
+
+            system_prompt = await asyncio.to_thread(self._build_system_prompt, username, session_title)
+            session_context = await asyncio.to_thread(self._build_session_context_note, username, session_title)
+            messages = await asyncio.to_thread(
+                self._build_messages,
+                chat_db,
+                session_id,
+                system_prompt,
+                message,
+                session_context,
+            )
+            await asyncio.to_thread(
+                self._append_trace,
+                username,
+                session_title,
+                {
+                    "event": "turn_start",
+                    "turn_id": turn_id,
+                    "session_id": session_id,
+                    "model": model,
+                    "thinking_level": thinking_level,
+                    "history_messages": len(messages),
+                    "system_chars": len(system_prompt),
+                },
+            )
+            ctx = ToolContext(
+                username=username,
+                session_id=session_id,
+                session_title=session_title,
+                manager=manager,
+                chat_db=chat_db,
+                compound_key=compound_key,
+                project_root=self._project_root,
+            )
+
+            final_text = ""
+            loop = asyncio.get_running_loop()
+            turn_deadline = loop.time() + self._turn_timeout_sec
+            last_fail_sig: tuple[str, str] | None = None
+            fail_streak = 0
+            circuit_broken = False
+
+            try:
+                async with asyncio.timeout(self._turn_timeout_sec):
+                    for step in range(1, MAX_AGENT_STEPS + 1):
+                        if loop.time() >= turn_deadline:
+                            raise TimeoutError("Turn wall-clock timeout exceeded")
+
+                        steps_run = step
+                        messages = self._compact_messages_for_step(messages)
+                        input_snapshot = [
+                            {k: v for k, v in m.items() if k != "content"} | {"content": str(m.get("content") or "")[:2000]}
+                            if m.get("role") == "system"
+                            else m
+                            for m in messages
+                        ]
+                        thinking_buf = ""
+                        text_buf = ""
+                        tool_calls: list[dict] = []
+                        finish_reason = None
+                        usage = None
+                        thinking_item_id = f"step-{step}-{uuid.uuid4().hex[:6]}"
+                        llm_t0 = time.monotonic()
+
+                        async for evt in self._stream_fn(
+                            messages=messages,
+                            tools=TOOL_DEFINITIONS,
+                            model=model,
+                            thinking_level=thinking_level,
+                        ):
+                            etype = evt.get("type")
+                            if etype == "thinking_delta":
+                                delta = evt.get("delta", "")
+                                if delta:
+                                    thinking_buf += delta
+                                    if manager:
+                                        await manager.send_personal_message(
+                                            {
+                                                "type": "thinking",
+                                                "text": thinking_buf,
+                                                "delta": delta,
+                                                "itemId": thinking_item_id,
+                                            },
+                                            compound_key,
+                                        )
+                            elif etype == "text_delta":
+                                delta = evt.get("delta", "")
+                                if delta:
+                                    text_buf += delta
+                                    if manager:
+                                        await manager.send_personal_message(
+                                            {"type": "chunk", "message": delta, "replace": False},
+                                            compound_key,
+                                        )
+                            elif etype == "tool_calls":
+                                tool_calls = evt.get("calls") or []
+                            elif etype == "finish":
+                                finish_reason = evt.get("finish_reason")
+                                usage = evt.get("usage")
+
+                        llm_ms = round((time.monotonic() - llm_t0) * 1000, 2)
+                        await asyncio.to_thread(
+                            self._append_trace,
+                            username,
+                            session_title,
+                            {
+                                "event": "llm_step",
+                                "turn_id": turn_id,
+                                "step": step,
+                                "llm_duration_ms": llm_ms,
+                                "finish_reason": finish_reason,
+                                "usage": usage,
+                                "thinking_chars": len(thinking_buf),
+                                "text_chars": len(text_buf),
+                                "tool_calls": tool_calls,
+                                "input_messages": input_snapshot,
+                            },
+                        )
+
+                        if tool_calls:
+                            self._persist_thinking(chat_db, session_id, thinking_buf)
+                            if text_buf.strip():
+                                self._persist_thinking(chat_db, session_id, text_buf)
+
+                            normalized_calls = []
+                            for tc in tool_calls:
+                                tc_id = tc.get("id") or f"call_{uuid.uuid4().hex[:10]}"
+                                fn = tc.get("function") or {}
+                                normalized_calls.append({
+                                    "id": tc_id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": fn.get("name", ""),
+                                        "arguments": fn.get("arguments", "{}"),
+                                    },
+                                })
+
+                            assistant_msg = format_assistant_tool_message(
+                                text_buf, normalized_calls, thinking_buf
+                            )
+                            messages.append(assistant_msg)
+
+                            for tc in normalized_calls:
+                                tc_id = tc["id"]
+                                fn_name = tc["function"]["name"]
+                                fn_args_raw = tc["function"]["arguments"]
+
+                                try:
+                                    preview_args = json.loads(fn_args_raw) if fn_args_raw else {}
+                                    if not isinstance(preview_args, dict):
+                                        preview_args = {}
+                                except Exception:
+                                    preview_args = {}
+
+                                if chat_db:
+                                    chat_db.update_tool_message(
+                                        session_id,
+                                        tc_id,
+                                        {
+                                            "toolCallId": tc_id,
+                                            "name": fn_name,
+                                            "title": fn_name,
+                                            "meta": preview_args,
+                                            "phase": "start",
+                                            "status": "running",
+                                        },
+                                    )
+                                if manager:
+                                    await manager.send_personal_message(
+                                        self._tool_event_packet("start", tc_id, fn_name, args=preview_args),
+                                        compound_key,
+                                    )
+
+                                tool_completed = False
+                                interrupted_msg = json.dumps({"error": "Tool execution interrupted before completion."})
+                                tool_t0 = time.monotonic()
+                                try:
+                                    result_str, parsed_args, is_error = await execute_tool(
+                                        fn_name, fn_args_raw, ctx
+                                    )
+                                    tool_completed = True
+                                finally:
+                                    tool_ms = round((time.monotonic() - tool_t0) * 1000, 2)
+                                    if not tool_completed:
+                                        if chat_db:
+                                            try:
+                                                chat_db.update_tool_message(
+                                                    session_id,
+                                                    tc_id,
+                                                    {
+                                                        "toolCallId": tc_id,
+                                                        "name": fn_name,
+                                                        "title": fn_name,
+                                                        "meta": preview_args,
+                                                        "phase": "result",
+                                                        "status": "failed",
+                                                        "isError": True,
+                                                        "result": interrupted_msg,
+                                                    },
+                                                )
+                                            except Exception as db_exc:
+                                                logger.warning(f"Failed to finalize interrupted tool {tc_id}: {db_exc}")
+                                        if manager and compound_key not in self._silent_aborts:
+                                            try:
+                                                await manager.send_personal_message(
+                                                    self._tool_event_packet(
+                                                        "result",
+                                                        tc_id,
+                                                        fn_name,
+                                                        args=preview_args,
+                                                        result=interrupted_msg,
+                                                        is_error=True,
+                                                    ),
+                                                    compound_key,
+                                                )
+                                            except Exception:
+                                                pass
+
+                                if chat_db:
+                                    chat_db.update_tool_message(
+                                        session_id,
+                                        tc_id,
+                                        {
+                                            "toolCallId": tc_id,
+                                            "name": fn_name,
+                                            "title": fn_name,
+                                            "meta": parsed_args,
+                                            "phase": "result",
+                                            "status": "failed" if is_error else "completed",
+                                            "isError": is_error,
+                                            "result": result_str,
+                                        },
+                                    )
+                                if manager:
+                                    await manager.send_personal_message(
+                                        self._tool_event_packet(
+                                            "result",
+                                            tc_id,
+                                            fn_name,
+                                            args=parsed_args,
+                                            result=result_str,
+                                            is_error=is_error,
+                                        ),
+                                        compound_key,
+                                    )
+
+                                messages.append({
+                                    "role": "tool",
+                                    "tool_call_id": tc_id,
+                                    "content": result_str[:MAX_OUTPUT_CHARS],
+                                })
+
+                                await asyncio.to_thread(
+                                    self._append_trace,
+                                    username,
+                                    session_title,
+                                    {
+                                        "event": "tool_exec",
+                                        "turn_id": turn_id,
+                                        "step": step,
+                                        "tool_call_id": tc_id,
+                                        "name": fn_name,
+                                        "args": parsed_args,
+                                        "duration_ms": tool_ms,
+                                        "is_error": is_error,
+                                        "result_chars": len(result_str),
+                                        "result_preview": result_str[:2000],
+                                    },
+                                )
+
+                                if is_error:
+                                    canon_args = json.dumps(parsed_args, sort_keys=True) if parsed_args else str(fn_args_raw)
+                                    sig = (fn_name, canon_args)
+                                    if sig == last_fail_sig:
+                                        fail_streak += 1
+                                    else:
+                                        last_fail_sig = sig
+                                        fail_streak = 1
+                                    if fail_streak >= MAX_CONSECUTIVE_IDENTICAL_FAILURES:
+                                        turn_status = "circuit_broken"
+                                        final_text = (
+                                            f"Stopped after {fail_streak} consecutive identical failures calling `{fn_name}`. "
+                                            "Please review the error details above or clarify how to proceed."
+                                        )
+                                        if chat_db:
+                                            chat_db.add_message(session_id, "agent", final_text)
+                                        circuit_broken = True
+                                        break
+                                else:
+                                    last_fail_sig = None
+                                    fail_streak = 0
+
+                            if circuit_broken:
+                                break
+                            continue
+
+                        # Final response (no tool calls)
+                        self._persist_thinking(chat_db, session_id, thinking_buf)
+                        final_text = text_buf.strip()
+                        if finish_reason == "length":
+                            note = "[Response truncated: model output token limit reached.]"
+                            final_text = f"{final_text}\n\n{note}" if final_text else note
+                        elif finish_reason == "content_filter" and not final_text:
+                            final_text = "Response was stopped by the provider content filter."
+                        elif finish_reason in (None, "incomplete") and not final_text:
+                            raise RuntimeError("Model stream ended unexpectedly without output.")
+
+                        if final_text and chat_db:
+                            chat_db.add_message(session_id, "agent", final_text)
+                        break
+                    else:
+                        turn_status = "max_steps"
+                        final_text = (
+                            "Reached the maximum tool-call step limit for this turn. "
+                            "Please review the progress above or ask me to continue."
+                        )
+                        if chat_db:
+                            chat_db.add_message(session_id, "agent", final_text)
+            except (TimeoutError, asyncio.TimeoutError):
+                turn_status = "timeout"
+                final_text = (
+                    "Reached the turn execution time limit before completion. "
+                    "Please review the progress above or narrow the request."
+                )
+                if chat_db:
+                    chat_db.add_message(session_id, "agent", final_text)
+
+            # Checkpoint any BookSim C++ edits made during the turn
+            try:
+                git_res = await asyncio.to_thread(
+                    checkpoint_commit, username, "Agent BookSim edit", session_title
+                )
+                if git_res.get("committed") or git_res.get("created_branch"):
+                    await notify_git_status(manager, username)
+            except Exception as git_err:
+                logger.warning(f"Failed post-turn git checkpoint for {username}: {git_err}")
+
+            if manager:
+                done_pkt: dict[str, Any] = {"type": "done"}
+                if final_text:
+                    done_pkt["finalText"] = final_text
+                await manager.send_personal_message(done_pkt, compound_key)
+
+        except asyncio.CancelledError:
+            turn_status = "aborted"
+            logger.info(f"Agent run cancelled for {compound_key}")
+            silent = compound_key in self._silent_aborts
+            self._silent_aborts.discard(compound_key)
+            if not silent and manager:
+                await manager.send_personal_message({"type": "aborted"}, compound_key)
+            raise
+        except Exception as exc:
+            turn_status = "error"
+            turn_error = str(exc) or "Agent execution failed"
+            err_msg = turn_error
+            logger.exception(f"Agent run error for {compound_key}: {err_msg}")
+            if chat_db:
+                try:
+                    chat_db.add_message(session_id, "agent", f"[Error] {err_msg}")
+                except Exception:
+                    pass
+            if manager:
+                await manager.send_personal_message(
+                    {"type": "error", "message": err_msg},
+                    compound_key,
+                )
+        finally:
+            self._append_trace(
+                username,
+                session_title,
+                {
+                    "event": "turn_end",
+                    "turn_id": turn_id,
+                    "session_id": session_id,
+                    "status": turn_status,
+                    "steps": steps_run,
+                    "duration_ms": round((time.monotonic() - turn_start_t) * 1000, 2),
+                    **({"error": turn_error} if turn_error else {}),
+                },
+            )
+            self._silent_aborts.discard(compound_key)
+            busy_sessions.discard(compound_key)
+            if self._active_tasks.get(compound_key) is asyncio.current_task():
+                self._active_tasks.pop(compound_key, None)

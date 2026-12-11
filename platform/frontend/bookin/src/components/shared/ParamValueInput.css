@@ -1,0 +1,24 @@
+.param-options-dropdown {
+  background: #252525;
+  border: 1px solid #444;
+  border-radius: 4px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+  max-height: 220px;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+
+.param-options-item {
+  padding: 6px 10px;
+  cursor: pointer;
+  color: var(--text);
+  font-size: 13px;
+  font-family: 'JetBrains Mono', monospace;
+  transition: background-color 0.15s;
+}
+
+.param-options-item:hover,
+.param-options-item.selected {
+  background-color: rgba(255, 255, 255, 0.1);
+}
+

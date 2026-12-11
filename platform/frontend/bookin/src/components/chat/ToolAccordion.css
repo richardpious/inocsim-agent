@@ -1,0 +1,230 @@
+/* ── Chat Accordions (Tool & Reasoning) ──────────── */
+.tool-accordion,
+.reasoning-accordion {
+  margin: 12px auto;
+  width: calc(100% - 32px);
+  box-sizing: border-box;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  overflow: hidden;
+  background-color: var(--code-bg);
+  transition: border-color 0.3s;
+  flex-shrink: 0;
+  min-height: 38px;
+}
+
+.tool-accordion-btn,
+.reasoning-accordion-btn {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 16px;
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--text);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  min-height: 38px;
+  transition: background-color 0.2s;
+}
+
+.tool-accordion-btn:hover,
+.reasoning-accordion-btn:hover {
+  background-color: rgba(255, 255, 255, 0.05);
+}
+
+.tool-accordion-btn:focus,
+.reasoning-accordion-btn:focus {
+  outline: none;
+}
+
+.tool-accordion-left,
+.reasoning-accordion-left {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.tool-accordion-icon-wrapper,
+.reasoning-accordion-icon-wrapper {
+  display: inline-flex;
+}
+
+.tool-accordion-icon {
+  color: var(--accent);
+}
+
+.reasoning-accordion-icon {
+  color: var(--text-secondary);
+}
+
+.tool-accordion-right,
+.reasoning-accordion-right {
+  display: inline-flex;
+  color: var(--text);
+  opacity: 0.7;
+}
+
+.tool-accordion-content,
+.reasoning-accordion-content {
+  border-top: 1px solid var(--border);
+  background-color: rgba(0, 0, 0, 0.12);
+}
+
+.tool-accordion-list {
+  padding: 12px 8px;
+}
+
+.tool-item-container {
+  border-bottom: 1px dashed rgba(255, 255, 255, 0.05);
+}
+.tool-item-container:last-child {
+  border-bottom: none;
+}
+
+.tool-item {
+  padding: 8px 12px;
+  font-size: 12px;
+  font-family: var(--mono);
+  line-height: 1.5;
+  color: var(--text);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  border-radius: 4px;
+  transition: background-color 0.15s ease;
+}
+
+.tool-item.expandable {
+  cursor: pointer;
+}
+
+.tool-item.expandable:hover,
+.tool-item.expandable.active {
+  background-color: rgba(255, 255, 255, 0.05);
+}
+
+.tool-item-left {
+  display: flex;
+  align-items: flex-start;
+  flex: 1;
+  min-width: 0;
+}
+
+.tool-item-prompt {
+  color: #10b981; /* Emerald 500 */
+  font-weight: bold;
+  margin-right: 8px;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.tool-item-command-wrapper {
+  word-break: break-all;
+  overflow-wrap: anywhere;
+}
+
+.tool-item-command {
+  font-weight: 600;
+  color: var(--text-h);
+}
+
+.tool-item-params {
+  opacity: 0.7;
+  font-family: var(--mono);
+  color: var(--text);
+  font-weight: normal;
+  font-style: italic;
+}
+
+.tool-item-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.tool-status-icon.success {
+  color: #10b981;
+}
+.tool-status-icon.error {
+  color: #ef4444;
+}
+.tool-status-icon.spinner {
+  color: #3b82f6;
+}
+
+.tool-output-toggle-btn {
+  color: var(--text);
+  opacity: 0.6;
+  display: flex;
+  align-items: center;
+}
+
+.tool-section {
+  margin-top: 6px;
+}
+.tool-section:first-child {
+  margin-top: 2px;
+}
+
+.tool-section-header {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary, rgba(255, 255, 255, 0.5));
+  margin-bottom: 2px;
+  padding-left: 2px;
+}
+
+.tool-output-wrapper {
+  overflow: hidden;
+  padding: 0 4px 8px 24px;
+}
+
+.tool-output-content {
+  margin: 2px 0 0 0;
+  padding: 8px 10px;
+  background-color: rgba(0, 0, 0, 0.4);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text);
+  max-height: 260px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.tool-output-content.error {
+  border-color: rgba(239, 68, 68, 0.4);
+  background-color: rgba(239, 68, 68, 0.08);
+  color: #fca5a5;
+}
+
+.activity-step-item {
+  border-bottom: 1px dashed rgba(255, 255, 255, 0.05);
+}
+
+.activity-step-item:last-child {
+  border-bottom: none;
+}
+
+.activity-step-item .reasoning-accordion-body {
+  padding: 8px 12px;
+  max-height: none;
+}

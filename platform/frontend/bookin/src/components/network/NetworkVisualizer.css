@@ -1,0 +1,819 @@
+/* ─── Network Visualizer ─── */
+
+.net-viz {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+  background: var(--bg-main);
+  color: var(--text-primary);
+  font-family: 'Inter', sans-serif;
+  overflow: hidden;
+  position: relative;
+}
+
+/* ─── Loading / Error States ─── */
+
+.net-viz-loading,
+.net-viz-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  gap: 16px;
+  color: var(--text-secondary);
+}
+
+.net-viz-error {
+  color: #ef4444;
+}
+
+.net-viz-spinner {
+  width: 40px;
+  height: 40px;
+  border: 3px solid rgba(255, 255, 255, 0.1);
+  border-top-color: #6366f1;
+  border-radius: 50%;
+  animation: netVizSpin 0.8s linear infinite;
+}
+
+@keyframes netVizSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ─── Topology Canvas ─── */
+
+.net-viz-canvas {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+}
+
+.net-viz-canvas svg {
+  width: 100%;
+  height: 100%;
+}
+
+/* Router nodes */
+.router-node {
+  cursor: pointer;
+  transition: filter 0.15s ease;
+}
+
+.router-node:hover {
+  filter: brightness(1.3);
+}
+
+.router-rect {
+  rx: 8;
+  ry: 8;
+  stroke-width: 1.5;
+  transition: stroke 0.15s ease, fill 0.15s ease;
+}
+
+.router-label {
+  fill: #e2e8f0;
+  font-size: 11px;
+  font-weight: 600;
+  text-anchor: middle;
+  dominant-baseline: central;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* Links */
+.mesh-link {
+  stroke: rgba(255, 255, 255, 0.15);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+}
+
+/* Flit dots */
+.flit-dot {
+  pointer-events: all;
+  cursor: pointer;
+}
+
+.flit-dot-head {
+  stroke: #fff;
+  stroke-width: 1.5;
+}
+
+.flit-dot-tail {
+  stroke: rgba(255, 255, 255, 0.4);
+  stroke-width: 1;
+}
+
+/* VC occupancy bars */
+.vc-bar-bg {
+  fill: rgba(255, 255, 255, 0.06);
+  rx: 1;
+}
+
+.vc-bar-fill {
+  rx: 1;
+  transition: width 0.15s ease;
+}
+
+/* ─── Tooltip ─── */
+
+.net-viz-tooltip {
+  position: absolute;
+  pointer-events: none;
+  background: rgba(15, 15, 20, 0.95);
+  border: 1px solid rgba(99, 102, 241, 0.3);
+  border-radius: 8px;
+  padding: 10px 14px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #e2e8f0;
+  z-index: 100;
+  backdrop-filter: blur(8px);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+  min-width: 140px;
+  transform: translate(-50%, -100%);
+  margin-top: -12px;
+}
+
+.net-viz-tooltip::after {
+  content: '';
+  position: absolute;
+  bottom: -5px;
+  left: 50%;
+  transform: translateX(-50%) rotate(45deg);
+  height: 8px;
+  background: rgba(15, 15, 20, 0.95);
+  border-right: 1px solid rgba(99, 102, 241, 0.3);
+  border-bottom: 1px solid rgba(99, 102, 241, 0.3);
+}
+
+.tooltip-label {
+  color: #94a3b8;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  margin-bottom: 2px;
+}
+
+.tooltip-value {
+  color: #f1f5f9;
+  font-weight: 500;
+}
+
+/* ─── Info Badge (top-right overlay) ─── */
+
+.net-viz-info-badge {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  background: rgba(15, 15, 20, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  padding: 12px 14px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  backdrop-filter: blur(8px);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  z-index: 10;
+}
+
+.net-viz-info-badge span {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.badge-accent {
+  color: #818cf8;
+  font-weight: 600;
+}
+
+/* ─── Heatmap Selector (Upward Dropdown in Timeline Dock) ─── */
+
+.net-viz-heatmap-dropdown {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.heatmap-dropdown-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+  color: #e2e8f0;
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.heatmap-dropdown-trigger:hover,
+.heatmap-dropdown-trigger.open {
+  background: rgba(129, 140, 248, 0.14);
+  border-color: rgba(129, 140, 248, 0.4);
+}
+
+.heatmap-trigger-label {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.heatmap-dropdown-trigger strong {
+  color: #e0e7ff;
+  font-weight: 600;
+}
+
+.heatmap-trigger-chevron {
+  color: var(--text-secondary);
+  transition: transform 0.15s ease;
+}
+
+.heatmap-trigger-chevron.open {
+  transform: rotate(180deg);
+}
+
+.heatmap-dropdown-menu {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  min-width: 150px;
+  padding: 4px;
+  background: rgba(15, 15, 20, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(10px);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 30;
+}
+
+.heatmap-dropdown-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 10px;
+  background: transparent;
+  border: none;
+  border-radius: 5px;
+  color: #cbd5e1;
+  font-size: 11.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.heatmap-dropdown-item:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+}
+
+.heatmap-dropdown-item.active {
+  background: rgba(129, 140, 248, 0.22);
+  color: #e0e7ff;
+}
+
+.heatmap-dropdown-item:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.heatmap-item-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #818cf8;
+  flex-shrink: 0;
+}
+
+/* ─── Flit / Packet Search (Timeline Dock) ─── */
+
+.net-viz-search-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 14px;
+  padding: 3px 6px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+}
+
+.net-viz-search-mode {
+  display: flex;
+  background: rgba(255, 255, 255, 0.05);
+  border-radius: 5px;
+  padding: 2px;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.search-mode-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 4px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.search-mode-btn.active {
+  background: rgba(129, 140, 248, 0.24);
+  color: #e0e7ff;
+}
+
+.net-viz-search-input {
+  width: 105px;
+  min-width: 0;
+  height: 26px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 5px;
+  color: #f1f5f9;
+  font-size: 12px;
+  padding: 0 8px;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s ease;
+}
+
+.net-viz-search-input:focus {
+  outline: none;
+  border-color: rgba(129, 140, 248, 0.5);
+}
+
+.net-viz-search-input::placeholder {
+  color: #64748b;
+}
+
+.net-viz-search-clear {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 26px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.net-viz-search-clear:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #f1f5f9;
+}
+
+.net-viz-search-submit {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2e8f0;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.net-viz-search-submit:hover:not(:disabled) {
+  background: rgba(129, 140, 248, 0.25);
+  border-color: rgba(129, 140, 248, 0.45);
+  color: #fff;
+}
+
+.net-viz-search-submit:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.net-viz-search-error {
+  color: #fca5a5;
+  font-size: 11px;
+  padding: 2px 4px;
+}
+
+/* ─── Timeline Controls ─── */
+
+.net-viz-timeline {
+  flex-shrink: 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  background: var(--bg-sidebar);
+  padding: 12px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.timeline-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.timeline-btn {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #e2e8f0;
+  border-radius: 6px;
+  width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+  padding: 0;
+}
+
+.timeline-btn:hover {
+  background: rgba(163, 163, 163, 0.15);
+  border-color: rgba(163, 163, 163, 0.3);
+}
+
+.timeline-btn.active {
+  background: rgba(163, 163, 163, 0.2);
+  border-color: rgba(163, 163, 163, 0.5);
+  color: #a3a3a3;
+}
+
+.timeline-btn:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+}
+
+.speed-selector {
+  display: flex;
+  gap: 2px;
+  margin-left: 4px;
+}
+
+.speed-btn {
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 4px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.speed-btn:first-child {
+  border-radius: 4px 0 0 4px;
+}
+
+.speed-btn:last-child {
+  border-radius: 0 4px 4px 0;
+}
+
+.speed-btn.active {
+  background: rgba(163, 163, 163, 0.2);
+  border-color: rgba(163, 163, 163, 0.4);
+  color: #a3a3a3;
+}
+
+.cycle-display {
+  margin-left: auto;
+  font-size: 13px;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cycle-current {
+  color: #e2e8f0;
+  font-weight: 600;
+  font-size: 15px;
+}
+
+.cycle-total {
+  color: var(--text-secondary);
+}
+
+.cycle-events {
+  margin-left: 12px;
+  font-size: 11px;
+  color: #a3a3a3;
+}
+
+/* ─── Smooth Seekbar ─── */
+
+.seekbar-container {
+  position: relative;
+  height: 52px;
+  cursor: pointer;
+  border-radius: 6px;
+  overflow: visible;
+  transition: transform 0.15s ease, height 0.15s ease;
+  user-select: none;
+}
+
+.seekbar-container.hovered,
+.seekbar-container.seeking {
+  transform: scaleY(1.15);
+  transform-origin: bottom;
+}
+
+.seekbar-svg {
+  display: block;
+  border-radius: 6px;
+  overflow: visible;
+}
+
+/* Hover line animation */
+.seekbar-hover-line {
+  opacity: 0.7;
+  transition: opacity 0.1s ease;
+}
+
+/* Position dot glow on hover */
+.seekbar-container.hovered .seekbar-position-dot,
+.seekbar-container.seeking .seekbar-position-dot {
+  r: 6;
+  filter: drop-shadow(0 0 6px rgba(129, 140, 248, 0.8));
+}
+
+.seekbar-position-dot {
+  transition: r 0.15s ease;
+}
+
+/* Hover tooltip */
+.seekbar-hover-tooltip {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  transform: translateX(-50%);
+  background: rgba(15, 15, 20, 0.92);
+  border: 1px solid rgba(129, 140, 248, 0.35);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #e2e8f0;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 20;
+  backdrop-filter: blur(8px);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.3px;
+}
+
+.seekbar-hover-tooltip::after {
+  content: '';
+  position: absolute;
+  bottom: -4px;
+  left: 50%;
+  transform: translateX(-50%) rotate(45deg);
+  width: 7px;
+  height: 7px;
+  background: rgba(15, 15, 20, 0.92);
+  border-right: 1px solid rgba(129, 140, 248, 0.35);
+  border-bottom: 1px solid rgba(129, 140, 248, 0.35);
+}
+
+/* ─── Cycle Input ─── */
+
+.cycle-input-wrapper {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 8px;
+}
+
+.cycle-input {
+  width: 60px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 4px;
+  color: #e2e8f0;
+  font-size: 12px;
+  padding: 4px 6px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.cycle-input:focus {
+  outline: none;
+  border-color: rgba(163, 163, 163, 0.5);
+}
+
+/* ─── Legend ─── */
+
+.net-viz-legend {
+  position: absolute;
+  bottom: 12px;
+  right: 12px;
+  background: rgba(15, 15, 20, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 10px;
+  color: var(--text-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  z-index: 10;
+  backdrop-filter: blur(8px);
+}
+
+.legend-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.legend-dot-head {
+  border: 1.5px solid #fff;
+}
+
+/* ─── Responsive ─── */
+
+@media (max-width: 768px) {
+  .net-viz-timeline {
+    padding: 8px 10px 12px;
+  }
+
+  .speed-selector {
+    display: none;
+  }
+}
+
+/* ─── Highlighted Path Overlay ─── */
+
+.path-line-glow {
+  stroke: rgba(245, 158, 11, 0.35);
+  stroke-width: 8;
+  stroke-linecap: round;
+  filter: drop-shadow(0 0 6px rgba(245, 158, 11, 0.6));
+}
+
+.path-line-flow {
+  stroke: #9ce1ffca;
+  stroke-width: 3.5;
+  stroke-linecap: round;
+  stroke-dasharray: 6 6;
+  animation: pathDashFlow 0.6s linear infinite;
+  filter: drop-shadow(0 0 5px rgba(56, 189, 248, 0.75));
+}
+
+@keyframes pathDashFlow {
+  from {
+    stroke-dashoffset: 12;
+  }
+
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.link-active-flow {
+  stroke: rgba(16, 185, 129, 0.5);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-dasharray: 4 8;
+  animation: pathDashFlow 0.55s linear infinite;
+  pointer-events: none;
+}
+
+@keyframes flitGlide {
+  from {
+    transform: translate(var(--flit-sx), var(--flit-sy));
+  }
+
+  to {
+    transform: translate(var(--flit-ex), var(--flit-ey));
+  }
+}
+
+.flit-glide {
+  animation: flitGlide var(--flit-dur, 1000ms) linear forwards;
+  will-change: transform;
+}
+
+.flit-selected-ring {
+  fill: none;
+  stroke: #73aec8;
+  stroke-width: 2;
+  animation: flitPulseRing 1.2s ease-in-out infinite;
+  pointer-events: none;
+}
+
+@keyframes flitPulseRing {
+  0% {
+    r: 10px;
+    opacity: 1;
+  }
+
+  100% {
+    r: 18px;
+    opacity: 0;
+  }
+}
+
+.flit-dot-selected {
+  stroke: #41c1f8 !important;
+  stroke-width: 2 !important;
+  filter: drop-shadow(0 0 8px #38bdf8) !important;
+}
+
+.router-badge-src {
+  fill: #22d3ee;
+  font-size: 8px;
+  font-weight: 700;
+  text-anchor: middle;
+  dominant-baseline: central;
+  pointer-events: none;
+  user-select: none;
+}
+
+.router-badge-dest {
+  fill: #c084fc;
+  font-size: 8px;
+  font-weight: 700;
+  text-anchor: middle;
+  dominant-baseline: central;
+  pointer-events: none;
+  user-select: none;
+}
+
+
+/* ─── Fetching Indicator ─── */
+.net-viz-fetching-indicator {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  background: rgba(15, 15, 20, 0.85);
+  border: 1px solid rgba(99, 102, 241, 0.4);
+  border-radius: 12px;
+  padding: 16px 24px;
+  font-size: 16px;
+  font-weight: 500;
+  color: #818cf8;
+  backdrop-filter: blur(12px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  z-index: 50;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
+  animation: pulseOpacity 1.5s infinite;
+}
+
+@keyframes pulseOpacity {
+  0% {
+    opacity: 0.7;
+  }
+
+  50% {
+    opacity: 1;
+  }
+
+  100% {
+    opacity: 0.7;
+  }
+}
+
+.net-viz-fetching-spinner {
+  width: 28px;
+  height: 28px;
+  border: 3px solid rgba(129, 140, 248, 0.2);
+  border-top-color: #818cf8;
+  border-radius: 50%;
+  animation: netVizSpin 0.8s linear infinite;
+}

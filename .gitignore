@@ -1,0 +1,58 @@
+# .gitignore
+
+# Python/Environment
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Node/Dependencies
+node_modules/
+package-lock.json
+
+# IDE/Editor
+.vscode/
+.idea/
+
+# Logs and Build
+logs/*
+*.log
+*.tmp
+
+# .Local database files
+platform/backend/chat
+
+# BookSim specific
+booksim/src/**/*.o
+booksim/src/**/*.d
+booksim/src/booksim
+
+# Chat db
+platform/backend/chat_history.db
+*.db
+*.sqlite
+*.sqlite3
+
+
+# Agent short term memory
+agent/memory/*.md
+
+# Agent / OpenClaw runtime state & generated files
+agent/openclaw-workspace-state.json
+agent/.openclaw/workspace-state.json
+agent/schema.json
+.openclaw/
+
+# Plugins (compiled/installed dependencies)
+plugins/*/node_modules/
+plugins/*/package-lock.json
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Temporary replit removal
+.replit
+replit.nix

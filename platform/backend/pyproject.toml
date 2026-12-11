@@ -1,0 +1,10 @@
+[tool.fastapi]
+reload_exclude = ["chat_history.db", "__pycache__", "*.pyc"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+    "ignore::starlette.testclient.StarletteDeprecationWarning",
+]
+

@@ -1,0 +1,19 @@
+# List your python dependencies here
+
+# Backend
+fastapi[standard]
+uvicorn
+pydantic
+watchdog
+websockets
+PyJWT
+bcrypt
+python-dotenv
+pytest
+pytest-asyncio
+indexed-gzip
+
+# System dependencies (install via OS package manager, not pip)
+# ripgrep  ->  sudo apt-get install ripgrep  (Ubuntu/Debian)
+#          ->  brew install ripgrep          (macOS)
+

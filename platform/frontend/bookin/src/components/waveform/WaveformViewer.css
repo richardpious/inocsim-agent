@@ -1,0 +1,448 @@
+/* ─── Waveform Viewer (GTKWave-style) ─── */
+
+.wave-viewer {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+  background: var(--bg-main);
+  color: var(--text-primary);
+  font-family: var(--sans);
+  overflow: hidden;
+  user-select: none;
+}
+
+.wave-loading,
+.wave-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  gap: 14px;
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+
+.wave-error {
+  color: #ef4444;
+}
+
+.wave-spinner {
+  width: 36px;
+  height: 36px;
+  border: 3px solid rgba(255, 255, 255, 0.1);
+  border-top-color: #38bdf8;
+  border-radius: 50%;
+  animation: waveSpin 0.8s linear infinite;
+}
+
+@keyframes waveSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ─── Top Toolbar ─── */
+
+.wave-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--bg-sidebar);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.wave-toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.wave-toolbar-sep {
+  width: 1px;
+  height: 20px;
+  background: rgba(255, 255, 255, 0.1);
+  margin: 0 4px;
+}
+
+.wave-btn {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: #e2e8f0;
+  border-radius: 5px;
+  height: 28px;
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.wave-btn:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.wave-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.wave-btn.active {
+  background: rgba(56, 189, 248, 0.2);
+  border-color: rgba(56, 189, 248, 0.5);
+  color: #7dd3fc;
+}
+
+.wave-meta-badges {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 12px;
+  font-family: var(--mono);
+  color: var(--text-secondary);
+}
+
+.wave-meta-badges strong {
+  color: #e2e8f0;
+  font-weight: 600;
+}
+
+.wave-cursor-badge {
+  color: #fbbf24;
+}
+
+.wave-delta-badge {
+  color: #c084fc;
+}
+
+/* ─── Main Split Body ─── */
+
+.wave-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Left Hierarchy Browser */
+.wave-tree-pane {
+  width: 250px;
+  min-width: 180px;
+  max-width: 460px;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-sidebar);
+  border-right: 1px solid rgba(255, 255, 255, 0.08);
+  flex-shrink: 0;
+}
+
+.wave-pane-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--text-secondary);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  height: 32px;
+  box-sizing: border-box;
+  flex-shrink: 0;
+}
+
+.wave-search-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  flex-shrink: 0;
+}
+
+.wave-search-input {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg-input);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 4px;
+  color: var(--text-primary);
+  font-size: 13px;
+  padding: 4px 8px;
+  outline: none;
+}
+
+.wave-search-input:focus {
+  border-color: rgba(56, 189, 248, 0.5);
+}
+
+.wave-tree-scroll {
+  flex: 1;
+  overflow: auto;
+  padding: 4px 0;
+}
+
+.wave-tree-node {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;
+  color: #cbd5e1;
+}
+
+.wave-tree-node:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.wave-tree-node.added {
+  color: #7dd3fc;
+}
+
+.wave-tree-label {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+
+.wave-tree-width {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #64748b;
+  flex-shrink: 0;
+}
+
+.wave-tree-add-btn {
+  opacity: 0;
+  background: transparent;
+  border: none;
+  color: #38bdf8;
+  cursor: pointer;
+  padding: 0 2px;
+  display: flex;
+  align-items: center;
+}
+
+.wave-tree-node:hover .wave-tree-add-btn {
+  opacity: 1;
+}
+
+/* Middle: Active Signal Names + Cursor Values */
+.wave-signals-pane {
+  width: 280px;
+  min-width: 200px;
+  max-width: 520px;
+  display: flex;
+  flex-direction: column;
+  background: #141418;
+  border-right: 1px solid rgba(255, 255, 255, 0.08);
+  flex-shrink: 0;
+}
+
+.wave-signals-list {
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.wave-signal-row {
+  height: 28px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  cursor: pointer;
+  font-size: 12.5px;
+}
+
+.wave-signal-row:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.wave-signal-row.selected {
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.wave-signal-row.dragging {
+  opacity: 0.45;
+}
+
+.wave-signal-row.drop-before {
+  border-top: 2px solid #38bdf8;
+}
+
+.wave-signal-row.drop-after {
+  border-bottom: 2px solid #38bdf8;
+}
+
+.wave-drag-handle {
+  color: #64748b;
+  flex-shrink: 0;
+  cursor: grab;
+  opacity: 0.55;
+}
+
+.wave-signal-row:hover .wave-drag-handle {
+  opacity: 1;
+}
+
+.wave-signal-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  color: #e2e8f0;
+}
+
+.wave-signal-val {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: #34d399;
+  max-width: 82px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.wave-signal-val.is-x {
+  color: #f87171;
+}
+
+.wave-signal-val.is-z {
+  color: #fbbf24;
+}
+
+.wave-remove-btn {
+  background: transparent;
+  border: none;
+  color: #64748b;
+  cursor: pointer;
+  padding: 2px;
+  display: flex;
+  align-items: center;
+  opacity: 0.6;
+}
+
+.wave-remove-btn:hover {
+  color: #f87171;
+  opacity: 1;
+}
+
+/* Right: Waveform Canvas Pane */
+.wave-canvas-pane {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: #0d0f14;
+  position: relative;
+  overflow: hidden;
+}
+
+.wave-ruler-wrap {
+  height: 32px;
+  flex-shrink: 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: #13161e;
+  position: relative;
+}
+
+.wave-canvas-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  position: relative;
+}
+
+.wave-canvas-el {
+  display: block;
+  width: 100%;
+  cursor: crosshair;
+}
+
+.wave-hscroll-bar {
+  height: 14px;
+  flex-shrink: 0;
+  background: #13161e;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  position: relative;
+  cursor: pointer;
+}
+
+.wave-hscroll-thumb {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 5px;
+  cursor: grab;
+  transition: background 0.15s ease;
+}
+
+.wave-hscroll-thumb:hover,
+.wave-hscroll-thumb:active {
+  background: rgba(56, 189, 248, 0.55);
+}
+
+.wave-empty-hint {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: 14px;
+  pointer-events: none;
+}
+
+.wave-fetching-pill {
+  position: absolute;
+  top: 40px;
+  right: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #7dd3fc;
+  font-size: 12px;
+  z-index: 15;
+  pointer-events: none;
+}
+
+.wave-resizer {
+  width: 4px;
+  cursor: col-resize;
+  background: transparent;
+  flex-shrink: 0;
+  transition: background 0.15s;
+}
+
+.wave-resizer:hover {
+  background: rgba(56, 189, 248, 0.5);
+}
+

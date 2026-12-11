@@ -1,0 +1,143 @@
+/* ── Sessions List ───────────────────────────── */
+.session-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 4px;
+  position: relative;
+  cursor: pointer;
+  transition: background-color 0.2s;
+  color: var(--text-secondary);
+  font-size: 0.85rem;
+}
+
+.session-item:hover {
+  background-color: #2a2a2a;
+}
+
+.session-item.active {
+  background-color: #252525;
+  color: white;
+  position: sticky;
+  top: 48px;
+  z-index: 20;
+}
+
+.session-menu-trigger {
+  cursor: pointer;
+  padding: 0 4px;
+  font-weight: bold;
+}
+
+.session-menu {
+  position: absolute;
+  right: 0;
+  top: 25px;
+  background-color: var(--bg-sidebar);
+  border: 1px solid var(--border-light);
+  border-radius: 4px;
+  z-index: 1000;
+  padding: 4px 0;
+  min-width: 120px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+}
+
+.session-menu-item {
+  padding: 8px 12px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.session-menu-item:hover {
+  background-color: #252525;
+}
+
+.session-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 0;
+  position: sticky;
+  top: 0;
+  background-color: var(--bg-sidebar);
+  padding: 0.75rem 0 0.5rem 0;
+  height: 48px;
+  box-sizing: border-box;
+  z-index: 25;
+  box-shadow: 0 4px 0 0 var(--bg-sidebar);
+}
+
+.session-header h2 {
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: var(--font-semibold);
+  color: var(--text-primary);
+}
+
+.session-add-icon {
+  cursor: pointer;
+  color: #8e8ea0;
+}
+
+.new-session-form {
+  margin-bottom: 1rem;
+}
+
+.confirm-overlay {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background-color: rgba(0, 0, 0, 0.5);
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  z-index: 2000;
+  animation: fadeIn 0.1s ease-out;
+}
+
+.confirm-overlay.fade-out {
+  animation: fadeOut 0.1s ease-out forwards;
+}
+
+.confirm-modal {
+  background-color: var(--bg-sidebar);
+  padding: 20px;
+  border-radius: 8px;
+  border: 1px solid var(--border-light);
+  color: white;
+  animation: slideIn 0.1s ease-out;
+}
+
+.fade-out .confirm-modal {
+  animation: slideOut 0.1s ease-out forwards;
+}
+
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 20px;
+}
+
+.confirm-btn-delete {
+  background-color: #cc0000;
+  color: white;
+  border: none;
+  padding: 5px 10px;
+  border-radius: 4px;
+}
+
+
+.session-input {
+  width: 100%;
+  padding: 0.5rem;
+  box-sizing: border-box;
+  background-color: var(--bg-input);
+  border: 1px solid var(--border-light);
+  border-radius: 4px;
+  color: white;
+  font-size: 0.875rem;
+}

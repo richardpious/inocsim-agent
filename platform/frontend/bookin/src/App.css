@@ -1,0 +1,70 @@
+/* ── Layout Overrides ───────────────────────────── */
+.main-layout {
+  z-index: auto;
+  position: relative;
+  overflow: hidden;
+}
+
+.main-content-window-wrapper {
+  flex: 1;
+  position: relative;
+  z-index: 0;
+  overflow: hidden;
+}
+
+.main-content {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  background-color: var(--bg-main);
+  overflow: hidden;
+}
+
+.resizer {
+  width: 4px;
+  background-color: transparent;
+  cursor: col-resize;
+  transition: background-color 0.2s;
+}
+
+.resizer:hover {
+  background-color: var(--border-light);
+}
+
+body.is-resizing * {
+  transition: none !important;
+}
+
+/* Toast Animation */
+.toast-container {
+  position: fixed;
+  bottom: 20px;
+  left: 0;
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  z-index: 2000;
+  pointer-events: none;
+}
+
+.toast {
+  padding: 12px 24px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: var(--shadow);
+  font-size: 0.9rem;
+  font-weight: 500;
+  text-align: left;
+  white-space: pre-wrap;
+  animation: slideIn 0.2s ease-out, fadeOut 0.5s ease-out 2.5s forwards;
+}
+
+.toast.toast-error {
+  color: #ff4d4f;
+  border-color: #ff4d4f;
+}

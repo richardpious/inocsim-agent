@@ -1,0 +1,7 @@
+{
+  "name": "bookin",
+  "private": true,
+  "workspaces": [
+    "platform/frontend/bookin"
+  ]
+}

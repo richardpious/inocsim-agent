@@ -1,0 +1,1168 @@
+"""Direct Python tool implementations for BookSim, files, VCD analysis, and shell commands."""
+
+import asyncio
+from dataclasses import dataclass
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+from typing import Any
+
+from models.booksim_git import (
+    checkpoint_commit,
+    get_user_booksim_lock,
+    notify_git_status,
+    suppress_watcher,
+)
+from models.search_engine import SearchEngine
+from paths import get_project_root
+
+logger = logging.getLogger("AgentTools")
+
+MAX_OUTPUT_CHARS = 28_000
+_SHELL_META_RE = re.compile(r"[;&|`><\n\r]|\$\(")
+_SAFE_MAKE_TARGETS = frozenset({"all", "clean", "booksim"})
+_SAFE_MAKE_FLAGS = frozenset({"-B", "-s", "-n", "--silent", "--always-make", "--dry-run"})
+_SAFE_GIT_SUBCOMMANDS = frozenset({"status", "diff", "log", "branch", "show"})
+_BLOCKED_GIT_FLAGS = (
+    "--output",
+    "--ext-diff",
+    "--textconv",
+    "--exec",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "-D",
+    "-d",
+    "-m",
+    "-M",
+    "-f",
+    "--delete",
+    "--move",
+    "--copy",
+    "--force",
+)
+_SENSITIVE_ENV_VARS = frozenset({"NVIDIA_API_KEY", "JWT_SECRET_KEY", "OPENAI_API_KEY"})
+
+_METRIC_PATTERNS: tuple[tuple[str, re.Pattern[str], type], ...] = (
+    ("packet_latency_avg", re.compile(r"Packet latency average\s*=\s*([\d\.]+)"), float),
+    ("packet_latency_min", re.compile(r"Packet latency average[\s\S]*?\tminimum\s*=\s*([\d\.]+)"), float),
+    ("packet_latency_max", re.compile(r"Packet latency average[\s\S]*?\tmaximum\s*=\s*([\d\.]+)"), float),
+    ("network_latency_avg", re.compile(r"Network latency average\s*=\s*([\d\.]+)"), float),
+    ("flit_latency_avg", re.compile(r"Flit latency average\s*=\s*([\d\.]+)"), float),
+    ("injected_packet_rate", re.compile(r"Injected packet rate average\s*=\s*([\d\.]+)"), float),
+    ("accepted_packet_rate", re.compile(r"Accepted packet rate average\s*=\s*([\d\.]+)"), float),
+    ("injected_flit_rate", re.compile(r"Injected flit rate average\s*=\s*([\d\.]+)"), float),
+    ("accepted_flit_rate", re.compile(r"Accepted flit rate average\s*=\s*([\d\.]+)"), float),
+    ("hops_avg", re.compile(r"Hops average\s*=\s*([\d\.]+)"), float),
+    ("total_run_time_sec", re.compile(r"Total run time\s*([\d\.]+)"), float),
+    ("total_cycles", re.compile(r"Time taken is\s*(\d+)\s*cycles"), int),
+)
+
+
+@dataclass
+class ToolContext:
+    username: str
+    session_id: str
+    session_title: str
+    manager: Any
+    chat_db: Any
+    compound_key: str
+    project_root: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.project_root:
+            self.project_root = get_project_root()
+        self.project_root = str(Path(self.project_root).resolve())
+
+    @property
+    def user_dir(self) -> str:
+        return os.path.join(self.project_root, "logs", self.username)
+
+    @property
+    def session_dir(self) -> str:
+        return os.path.join(self.user_dir, self.session_title or self.session_id)
+
+    @property
+    def user_booksim_dir(self) -> str:
+        return os.path.join(self.user_dir, "booksim")
+
+
+def _is_within(path: str, base_dir: str) -> bool:
+    try:
+        return Path(path).resolve().is_relative_to(Path(base_dir).resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def _has_parent_traversal(rel_path: str) -> bool:
+    return ".." in Path(rel_path.replace("\\", "/")).parts
+
+
+def _normalize_raw_path(raw_path: str) -> str:
+    cleaned = raw_path.strip()
+    for prefix in ("/sandbox/runs/", "/sandbox/", "runs/"):
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix):]
+    while cleaned.startswith("../"):
+        cleaned = cleaned[3:]
+    if cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def _resolve_path(raw_path: str, ctx: ToolContext, *, for_write: bool = False) -> str | None:
+    """Resolve a user/model-supplied path safely within the user's workspace."""
+    if not raw_path or not raw_path.strip():
+        return None
+
+    stripped = raw_path.strip()
+    if os.path.isabs(stripped) and not stripped.startswith("/sandbox/"):
+        resolved = str(Path(stripped).resolve())
+        if for_write:
+            return resolved if _is_within(resolved, ctx.user_dir) else None
+        allowed_roots = (
+            ctx.user_dir,
+            os.path.join(ctx.project_root, "docs"),
+            os.path.join(ctx.project_root, "configs"),
+            os.path.join(ctx.project_root, "booksim"),
+        )
+        return resolved if any(_is_within(resolved, r) for r in allowed_roots) else None
+
+    rel = _normalize_raw_path(stripped)
+    if not rel or rel == ".":
+        return str(Path(ctx.session_dir).resolve())
+    if _has_parent_traversal(rel):
+        return None
+
+    # Strip explicit logs/<username>/ prefix if provided
+    user_prefix = f"logs/{ctx.username}/"
+    if rel.startswith(user_prefix):
+        rel = rel[len(user_prefix):]
+        if not rel or rel == ".":
+            return str(Path(ctx.session_dir).resolve())
+    elif rel == "logs" or rel.startswith("logs/"):
+        return None  # Never cross into another user's logs directory
+
+    candidates: list[tuple[str, str]] = []
+    if rel == "booksim" or rel.startswith("booksim/"):
+        candidates.append((os.path.join(ctx.user_dir, rel), ctx.user_booksim_dir))
+        if not for_write:
+            candidates.append((os.path.join(ctx.project_root, rel), os.path.join(ctx.project_root, "booksim")))
+    elif rel == "configs" or rel.startswith("configs/"):
+        candidates.append((os.path.join(ctx.session_dir, rel), ctx.session_dir))
+        candidates.append((os.path.join(ctx.user_dir, rel), ctx.user_dir))
+        if not for_write:
+            candidates.append((os.path.join(ctx.project_root, rel), os.path.join(ctx.project_root, "configs")))
+    elif (rel == "docs" or rel.startswith("docs/")) and not for_write:
+        candidates.append((os.path.join(ctx.project_root, rel), os.path.join(ctx.project_root, "docs")))
+    elif rel in {"MEMORY.md", "USER.md"} or rel.startswith("memory/"):
+        candidates.append((os.path.join(ctx.user_dir, rel), ctx.user_dir))
+    else:
+        candidates.append((os.path.join(ctx.session_dir, rel), ctx.session_dir))
+        candidates.append((os.path.join(ctx.user_dir, rel), ctx.user_dir))
+
+    valid: list[str] = []
+    for c, base in candidates:
+        if _is_within(c, base):
+            valid.append(str(Path(c).resolve()))
+        elif os.path.lexists(c):
+            return None  # Existing symlink/file points outside allowed base; do not fall back
+    if not valid:
+        return None
+
+    for c in valid:
+        if os.path.exists(c):
+            return c
+    return valid[0]
+
+
+def resolve_preview_filepath(
+    raw_filepath: str, username: str, session_title: str, root_dir: str
+) -> str:
+    """Resolve a path to a project-root-relative path suitable for frontend file preview."""
+    safe_filepath = _normalize_raw_path(raw_filepath).lstrip("/")
+    session_dir = session_title or "session"
+
+    if safe_filepath.startswith("docs/") or safe_filepath.startswith("logs/"):
+        return safe_filepath
+    if safe_filepath.startswith(f"{session_dir}/"):
+        return f"logs/{username}/{safe_filepath}"
+    if safe_filepath.startswith("booksim/") or safe_filepath == "booksim":
+        user_path = f"logs/{username}/{safe_filepath}"
+        session_path = f"logs/{username}/{session_dir}/{safe_filepath}"
+        if os.path.isfile(os.path.join(root_dir, user_path)):
+            return user_path
+        if os.path.isfile(os.path.join(root_dir, session_path)):
+            return session_path
+        return user_path
+
+    session_path = f"logs/{username}/{session_dir}/{safe_filepath}"
+    user_path = f"logs/{username}/{safe_filepath}"
+    if os.path.isfile(os.path.join(root_dir, session_path)):
+        return session_path
+    if os.path.isfile(os.path.join(root_dir, user_path)):
+        return user_path
+    return session_path
+
+
+def _truncate_text(text: str, limit: int = MAX_OUTPUT_CHARS, hint: str = "") -> str:
+    if len(text) <= limit:
+        return text
+    suffix = f"\n\n... [truncated {len(text) - limit} chars. {hint}]"
+    return text[: max(500, limit - len(suffix))] + suffix
+
+
+def _json_result(payload: Any, truncate_hint: str = "") -> str:
+    text = json.dumps(payload, indent=2)
+    if len(text) <= MAX_OUTPUT_CHARS:
+        return text
+    truncated = {
+        "truncated": True,
+        "maxChars": MAX_OUTPUT_CHARS,
+        "hint": truncate_hint or "Output exceeded character limit. Narrow the range or apply filters.",
+        "preview": text[: MAX_OUTPUT_CHARS - 500],
+    }
+    return json.dumps(truncated, indent=2)
+
+
+async def _maybe_checkpoint_booksim(target_path: str, ctx: ToolContext, message: str) -> None:
+    if not _is_within(target_path, ctx.user_booksim_dir):
+        return
+    git_res = await asyncio.to_thread(
+        checkpoint_commit, ctx.username, message, ctx.session_title
+    )
+    if git_res.get("committed") or git_res.get("created_branch"):
+        await notify_git_status(ctx.manager, ctx.username)
+
+
+def _find_vcd_in_dir(dir_path: str) -> str | None:
+    for preferred in ("booksim.vcd.gz", "booksim.vcd", "booksim_trace.vcd.gz"):
+        candidate = os.path.join(dir_path, preferred)
+        if os.path.isfile(candidate):
+            return candidate
+    try:
+        for entry in sorted(os.listdir(dir_path)):
+            if entry.endswith((".vcd.gz", ".vcd")):
+                candidate = os.path.join(dir_path, entry)
+                if os.path.isfile(candidate):
+                    return candidate
+    except OSError:
+        pass
+    return None
+
+
+def _resolve_vcd_path(raw_path: str, ctx: ToolContext) -> str | None:
+    target = _resolve_path(raw_path, ctx, for_write=False)
+    if not target:
+        return None
+    if os.path.isfile(target):
+        return target
+    if os.path.isdir(target):
+        return _find_vcd_in_dir(target)
+    return None
+
+
+def _resolve_config_for_sim(raw_path: str, ctx: ToolContext) -> str | None:
+    rel = _normalize_raw_path(raw_path)
+    if _has_parent_traversal(rel):
+        return None
+    candidates = [
+        os.path.join(ctx.session_dir, "configs", os.path.basename(rel)),
+        os.path.join(ctx.session_dir, rel),
+        os.path.join(ctx.user_dir, "configs", os.path.basename(rel)),
+        os.path.join(ctx.user_dir, rel),
+    ]
+    if os.path.isabs(raw_path.strip()) and _is_within(raw_path.strip(), ctx.user_dir):
+        candidates.insert(0, raw_path.strip())
+    for c in candidates:
+        if _is_within(c, ctx.user_dir) and os.path.isfile(c):
+            return str(Path(c).resolve())
+    return None
+
+
+def _stage_auxiliary_network_file(
+    target_config_path: str, source_config_path: str, run_dir: str, ctx: ToolContext
+) -> None:
+    try:
+        with open(target_config_path, "r", encoding="utf-8") as f:
+            cfg_text = f.read()
+        match = re.search(r"^\s*network_file\s*=\s*([^;\n]+);", cfg_text, re.MULTILINE)
+        if not match:
+            return
+        net_file = match.group(1).split("//")[0].strip().strip("'\"").strip()
+        if not net_file:
+            return
+        src_dir = os.path.dirname(source_config_path)
+        for cand, base in (
+            (os.path.join(src_dir, net_file), ctx.user_dir),
+            (os.path.join(ctx.session_dir, "configs", net_file), ctx.session_dir),
+            (os.path.join(ctx.session_dir, net_file), ctx.session_dir),
+            (os.path.join(ctx.project_root, "configs", net_file), os.path.join(ctx.project_root, "configs")),
+        ):
+            if _is_within(cand, base) and os.path.isfile(cand):
+                dest_name = os.path.basename(net_file)
+                shutil.copy2(cand, os.path.join(run_dir, dest_name))
+                layout = f"{cand}.layout.json"
+                if os.path.isfile(layout):
+                    shutil.copy2(layout, os.path.join(run_dir, f"{dest_name}.layout.json"))
+                # BookSim parser expects unquoted string parameter
+                updated = re.sub(
+                    r"^\s*network_file\s*=.*$",
+                    f"network_file = {dest_name};",
+                    cfg_text,
+                    flags=re.MULTILINE,
+                )
+                with open(target_config_path, "w", encoding="utf-8") as f:
+                    f.write(updated)
+                return
+    except Exception as exc:
+        logger.debug(f"Non-fatal error staging network_file: {exc}")
+
+
+def _parse_booksim_metrics(log_content: str) -> dict[str, Any]:
+    metrics: dict[str, Any] = {}
+    for key, pattern, caster in _METRIC_PATTERNS:
+        m = pattern.search(log_content)
+        if m:
+            metrics[key] = caster(m.group(1))
+    return metrics
+
+
+# ---------------------------------------------------------------------------
+# Tool handlers
+# ---------------------------------------------------------------------------
+
+
+async def _tool_read_file(args: dict, ctx: ToolContext) -> str:
+    path = str(args.get("path", "")).strip()
+    if not path:
+        return json.dumps({"error": "Missing required parameter: path"})
+    if path.endswith((".vcd", ".vcd.gz")):
+        return json.dumps({"error": "Do not read .vcd/.vcd.gz files directly. Use vcd_summary, vcd_inspect_cycles, or vcd_trace_flit."})
+
+    target = _resolve_path(path, ctx, for_write=False)
+    if not target or not os.path.isfile(target):
+        return json.dumps({"error": f"File not found: {path}"})
+
+    start_line = max(1, int(args.get("start_line") or 1))
+    end_line = int(args.get("end_line") or (start_line + 199))
+    if end_line < start_line:
+        end_line = start_line
+
+    def _read() -> str:
+        sliced: list[str] = []
+        total = 0
+        collected_chars = 0
+        with open(target, "r", encoding="utf-8", errors="replace") as f:
+            for idx, line in enumerate(f, start=1):
+                total = idx
+                if idx < start_line or idx > end_line:
+                    continue
+                if collected_chars <= MAX_OUTPUT_CHARS + 2000:
+                    formatted = f"{idx}: {line.rstrip()}"
+                    sliced.append(formatted)
+                    collected_chars += len(formatted) + 1
+        rel = os.path.relpath(target, ctx.project_root)
+        shown_end = min(end_line, total)
+        header = f"File: {rel} (lines {start_line}-{shown_end} of {total})\n"
+        return _truncate_text(header + "\n".join(sliced), hint="Use smaller start_line/end_line range.")
+
+    return await asyncio.to_thread(_read)
+
+
+async def _tool_write_file(args: dict, ctx: ToolContext) -> str:
+    path = str(args.get("path", "")).strip()
+    content = args.get("content")
+    if not path or content is None:
+        return json.dumps({"error": "Missing required parameters: path and content"})
+
+    target = _resolve_path(path, ctx, for_write=True)
+    if not target:
+        return json.dumps({"error": f"Write access denied for path: {path}"})
+
+    is_booksim = _is_within(target, ctx.user_booksim_dir)
+    if is_booksim:
+        suppress_watcher(ctx.username, 2.0)
+
+    def _write() -> None:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as f:
+            f.write(str(content))
+
+    await asyncio.to_thread(_write)
+    await _maybe_checkpoint_booksim(target, ctx, f"Edit {os.path.basename(target)}")
+    rel = os.path.relpath(target, ctx.project_root)
+    return json.dumps({"success": True, "path": rel, "bytes": len(str(content))})
+
+
+async def _tool_edit_file(args: dict, ctx: ToolContext) -> str:
+    path = str(args.get("path", "")).strip()
+    old_text = args.get("old_text")
+    new_text = args.get("new_text")
+    if not path or old_text is None or new_text is None:
+        return json.dumps({"error": "Missing required parameters: path, old_text, new_text"})
+
+    target = _resolve_path(path, ctx, for_write=True)
+    if not target or not os.path.isfile(target):
+        return json.dumps({"error": f"Editable file not found: {path}"})
+
+    def _edit() -> tuple[bool, str]:
+        with open(target, "r", encoding="utf-8") as f:
+            text = f.read()
+        count = text.count(str(old_text))
+        if count == 0:
+            return False, "old_text was not found in the file."
+        if count > 1:
+            return False, f"old_text matched {count} times; provide more surrounding context."
+        updated = text.replace(str(old_text), str(new_text), 1)
+        with open(target, "w", encoding="utf-8") as f:
+            f.write(updated)
+        return True, "ok"
+
+    if _is_within(target, ctx.user_booksim_dir):
+        suppress_watcher(ctx.username, 2.0)
+    ok, msg = await asyncio.to_thread(_edit)
+    if not ok:
+        return json.dumps({"success": False, "error": msg})
+    await _maybe_checkpoint_booksim(target, ctx, f"Edit {os.path.basename(target)}")
+    return json.dumps({"success": True, "path": os.path.relpath(target, ctx.project_root)})
+
+
+async def _tool_list_dir(args: dict, ctx: ToolContext) -> str:
+    path = str(args.get("path", ".")).strip() or "."
+    target = _resolve_path(path, ctx, for_write=False)
+    if not target or not os.path.isdir(target):
+        return json.dumps({"error": f"Directory not found: {path}"})
+
+    def _list() -> list[str]:
+        entries = []
+        for name in sorted(os.listdir(target)):
+            if name in {".git", "__pycache__"} or name.endswith((".o", ".d")):
+                continue
+            full = os.path.join(target, name)
+            entries.append(f"{name}/" if os.path.isdir(full) else name)
+        return entries
+
+    entries = await asyncio.to_thread(_list)
+    return json.dumps({
+        "directory": os.path.relpath(target, ctx.project_root),
+        "entries": entries[:200],
+        "truncated": len(entries) > 200,
+    }, indent=2)
+
+
+async def _tool_grep_search(args: dict, ctx: ToolContext) -> str:
+    query = str(args.get("query", "")).strip()
+    if not query:
+        return json.dumps({"error": "Missing required parameter: query"})
+
+    raw_path = str(args.get("path", "")).strip()
+    if raw_path:
+        search_target = _resolve_path(raw_path, ctx, for_write=False)
+        if not search_target:
+            return json.dumps({"error": f"Path not accessible: {raw_path}"})
+    else:
+        search_target = ctx.user_booksim_dir
+    if not os.path.exists(search_target):
+        search_target = ctx.session_dir
+
+    engine = SearchEngine()
+    matches = await engine.search(query, path=search_target, username=ctx.username)
+    compact: dict[str, list[dict]] = {}
+    total_entries = 0
+    for fpath, hits in matches.items():
+        compact[fpath] = [{"line": h["line"], "text": h["text"][:200]} for h in hits[:10]]
+        total_entries += len(compact[fpath])
+        if total_entries >= 80:
+            break
+    return _json_result({"query": query, "results": compact})
+
+
+def _validate_exec_cmd(
+    command: str, cwd_arg: str, ctx: ToolContext
+) -> tuple[list[str] | None, str | None, str | None]:
+    """Validate and parse an allowlisted exec_cmd invocation without a shell."""
+    if _SHELL_META_RE.search(command):
+        return None, None, "Shell operators and command chaining are not permitted."
+
+    try:
+        argv = shlex.split(command)
+    except ValueError as exc:
+        return None, None, f"Invalid command syntax: {exc}"
+
+    if not argv:
+        return None, None, "Missing required parameter: command"
+
+    prog = argv[0]
+    if prog not in {"make", "git"}:
+        return None, None, f"Command '{prog}' is not permitted. Only 'make' and read-only 'git' are allowed."
+
+    if prog == "make":
+        default_cwd = os.path.join(ctx.user_booksim_dir, "src")
+        if not os.path.isdir(default_cwd):
+            default_cwd = ctx.user_booksim_dir
+        cwd = _resolve_path(cwd_arg, ctx, for_write=True) if cwd_arg else default_cwd
+        if not cwd or not _is_within(cwd, ctx.user_booksim_dir) or not os.path.isdir(cwd):
+            return None, None, "cwd outside your booksim workspace is not permitted for make."
+
+        for arg in argv[1:]:
+            if "=" in arg:
+                return None, None, f"Makefile variable overrides ('{arg}') are not permitted."
+            if arg in _SAFE_MAKE_FLAGS or arg in _SAFE_MAKE_TARGETS:
+                continue
+            if re.fullmatch(r"-j\d*", arg):
+                continue
+            return None, None, f"make argument '{arg}' is not permitted."
+        return argv, cwd, None
+
+    # prog == "git"
+    cwd = _resolve_path(cwd_arg, ctx, for_write=True) if cwd_arg else ctx.user_booksim_dir
+    if not cwd or not _is_within(cwd, ctx.user_booksim_dir) or not os.path.isdir(cwd):
+        return None, None, "cwd outside your booksim workspace is not permitted for git."
+    if len(argv) < 2 or argv[1] not in _SAFE_GIT_SUBCOMMANDS:
+        return None, None, "git subcommand is not permitted; only status, diff, log, branch, show are allowed."
+    for arg in argv[2:]:
+        if any(arg == flag or arg.startswith(f"{flag}=") for flag in _BLOCKED_GIT_FLAGS):
+            return None, None, f"git flag '{arg}' is not permitted."
+    return argv, cwd, None
+
+
+def _terminate_process_group(proc: Any) -> None:
+    """Terminate an entire subprocess group so grandchildren do not outlive timeout/cancel."""
+    pid = getattr(proc, "pid", None)
+    if pid:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+
+
+async def _read_capped_stream(stream: asyncio.StreamReader | None, max_bytes: int = 262_144) -> bytes:
+    if stream is None:
+        return b""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await stream.read(16_384)
+        if not chunk:
+            break
+        if total < max_bytes:
+            take = chunk[: max_bytes - total]
+            chunks.append(take)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
+async def _tool_exec_cmd(args: dict, ctx: ToolContext) -> str:
+    command = str(args.get("command", "")).strip()
+    if not command:
+        return json.dumps({"error": "Missing required parameter: command"})
+
+    cwd_arg = str(args.get("cwd", "")).strip()
+    argv, cwd, err = _validate_exec_cmd(command, cwd_arg, ctx)
+    if err or not argv or not cwd:
+        return json.dumps({"success": False, "error": err or "Command is not permitted."})
+
+    safe_env = {k: v for k, v in os.environ.items() if k not in _SENSITIVE_ENV_VARS}
+    timeout = min(180, max(5, int(args.get("timeout_sec") or 60)))
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        cwd=cwd,
+        env=safe_env,
+        start_new_session=True,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout_b, stderr_b, _ = await asyncio.wait_for(
+            asyncio.gather(
+                _read_capped_stream(proc.stdout),
+                _read_capped_stream(proc.stderr),
+                proc.wait(),
+            ),
+            timeout=timeout,
+        )
+    except asyncio.TimeoutError:
+        _terminate_process_group(proc)
+        await proc.wait()
+        return json.dumps({"success": False, "error": f"Command timed out after {timeout}s"})
+    except asyncio.CancelledError:
+        _terminate_process_group(proc)
+        await proc.wait()
+        raise
+
+    stdout = _truncate_text(stdout_b.decode("utf-8", errors="replace"), 14_000)
+    stderr = _truncate_text(stderr_b.decode("utf-8", errors="replace"), 6_000)
+    return json.dumps({
+        "success": proc.returncode == 0,
+        "exit_code": proc.returncode,
+        "stdout": stdout,
+        "stderr": stderr,
+    }, indent=2)
+
+
+async def _tool_file_open(args: dict, ctx: ToolContext) -> str:
+    raw_filepath = str(args.get("filepath", "")).strip()
+    if not raw_filepath:
+        return json.dumps({"error": "Missing required parameter: filepath"})
+
+    host_filepath = resolve_preview_filepath(
+        raw_filepath, ctx.username, ctx.session_title, ctx.project_root
+    )
+    if ctx.manager:
+        await ctx.manager.send_personal_message(
+            {"type": "file-preview", "data": host_filepath},
+            ctx.compound_key,
+        )
+    return json.dumps({"action": "preview_requested", "filepath": host_filepath})
+
+
+async def _tool_run_simulation(args: dict, ctx: ToolContext) -> str:
+    raw_config = str(args.get("config_filepath", "")).strip()
+    run_descriptor = str(args.get("run_descriptor", "run")).strip() or "run"
+    if not raw_config:
+        return json.dumps({"success": False, "error": "Missing required parameter: config_filepath"})
+
+    def _stage_run() -> tuple[str | None, str | None, str | None, str | None]:
+        os.makedirs(ctx.session_dir, exist_ok=True)
+        source_cfg = _resolve_config_for_sim(raw_config, ctx)
+        if not source_cfg:
+            return None, None, None, None
+
+        max_num = 0
+        existing_folder = None
+        for entry in os.listdir(ctx.session_dir):
+            m = re.match(r"^run_(\d+)_(.+)$", entry)
+            if m:
+                max_num = max(max_num, int(m.group(1)))
+                if m.group(2) == run_descriptor:
+                    existing_folder = entry
+
+        folder = existing_folder or f"run_{(max_num + 1):02d}_{run_descriptor}"
+        r_dir = os.path.join(ctx.session_dir, folder)
+        os.makedirs(r_dir, exist_ok=True)
+
+        t_cfg = os.path.join(r_dir, "config.cfg")
+        shutil.copy2(source_cfg, t_cfg)
+        _stage_auxiliary_network_file(t_cfg, source_cfg, r_dir, ctx)
+        return source_cfg, folder, r_dir, t_cfg
+
+    source_cfg, run_folder, run_dir, target_cfg = await asyncio.to_thread(_stage_run)
+    if not source_cfg or not run_folder or not run_dir or not target_cfg:
+        return json.dumps({
+            "success": False,
+            "error": f"Config file not found for '{raw_config}'. Create it under configs/<name>.cfg first.",
+        })
+
+    # Checkpoint any BookSim C++ edits & record git_info.json
+    if os.path.isdir(os.path.join(ctx.user_booksim_dir, ".git")):
+        try:
+            git_res = await asyncio.to_thread(
+                checkpoint_commit,
+                ctx.username,
+                "Auto-checkpoint before simulation",
+                ctx.session_title,
+            )
+            if git_res.get("committed") or git_res.get("created_branch"):
+                await notify_git_status(ctx.manager, ctx.username)
+
+            def _write_git_info() -> None:
+                with open(os.path.join(run_dir, "git_info.json"), "w", encoding="utf-8") as f:
+                    json.dump(
+                        {"branch": git_res.get("branch", ""), "commit": git_res.get("commit", "")},
+                        f,
+                        indent=2,
+                    )
+
+            await asyncio.to_thread(_write_git_info)
+        except Exception as exc:
+            logger.warning(f"Non-fatal git checkpoint error before simulation: {exc}")
+
+    user_binary = os.path.join(ctx.user_booksim_dir, "src", "booksim")
+    booksim_binary = user_binary if os.path.isfile(user_binary) else os.path.join(
+        ctx.project_root, "booksim", "src", "booksim"
+    )
+    if not os.path.isfile(booksim_binary):
+        return json.dumps({"success": False, "error": f"BookSim binary not found at {booksim_binary}"})
+
+    log_path = os.path.join(run_dir, "simulation_output.log")
+
+    def _spawn_booksim() -> tuple[subprocess.Popen, Any]:
+        with get_user_booksim_lock(ctx.username):
+            lf = open(log_path, "w", encoding="utf-8")
+            p = subprocess.Popen(
+                [booksim_binary, "config.cfg"],
+                cwd=run_dir,
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            return p, lf
+
+    proc, log_file = await asyncio.to_thread(_spawn_booksim)
+
+    try:
+        await asyncio.wait_for(asyncio.to_thread(proc.wait), timeout=300.0)
+    except asyncio.TimeoutError:
+        _terminate_process_group(proc)
+        await asyncio.to_thread(proc.wait)
+        return json.dumps({"success": False, "error": "Simulation timed out after 300s"})
+    except asyncio.CancelledError:
+        _terminate_process_group(proc)
+        await asyncio.to_thread(proc.wait)
+        raise
+    finally:
+        if not log_file.closed:
+            log_file.close()
+
+    def _read_log() -> str:
+        size = os.path.getsize(log_path)
+        if size <= 262_144:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                return f.read()
+        with open(log_path, "rb") as f:
+            head = f.read(65_536).decode("utf-8", errors="replace")
+            f.seek(max(0, size - 131_072))
+            tail = f.read(131_072).decode("utf-8", errors="replace")
+        return f"{head}\n... [log truncated in middle] ...\n{tail}"
+
+    log_content = await asyncio.to_thread(_read_log)
+
+    rel_run_dir = os.path.relpath(run_dir, ctx.project_root)
+    rel_cfg = os.path.relpath(target_cfg, ctx.project_root)
+    rel_log = os.path.relpath(log_path, ctx.project_root)
+
+    if proc.returncode != 0 and "Total run time" not in log_content:
+        if len(log_content) > 3000:
+            snippet = (
+                f"--- START OF LOG ---\n{log_content[:1500]}\n\n"
+                f"... [TRUNCATED] ...\n\n--- END OF LOG ---\n{log_content[-1500:]}"
+            )
+        else:
+            snippet = log_content
+        return json.dumps({
+            "success": False,
+            "run_directory": rel_run_dir,
+            "log_file": rel_log,
+            "error": f"BookSim failed with exit code {proc.returncode}.",
+            "log_snippet": snippet,
+        }, indent=2)
+
+    # Pre-build VCD index in background & notify UI
+    vcd_file = _find_vcd_in_dir(run_dir)
+    if vcd_file:
+        from routes.vcd_routes import ensure_vcd_index
+        asyncio.create_task(asyncio.to_thread(ensure_vcd_index, vcd_file))
+
+    if ctx.manager:
+        await ctx.manager.send_personal_message(
+            {"type": "simulation-completed", "path": log_path},
+            ctx.compound_key,
+        )
+
+    metrics = _parse_booksim_metrics(log_content)
+    return json.dumps({
+        "success": True,
+        "run_folder": run_folder,
+        "run_directory": rel_run_dir,
+        "config_file": rel_cfg,
+        "log_file": rel_log,
+        "vcd_file": os.path.relpath(vcd_file, ctx.project_root) if vcd_file else None,
+        "metrics": metrics,
+    }, indent=2)
+
+
+async def _tool_vcd_summary(args: dict, ctx: ToolContext) -> str:
+    raw_path = str(args.get("path", "")).strip()
+    abs_vcd = _resolve_vcd_path(raw_path, ctx)
+    if not abs_vcd:
+        return json.dumps({"success": False, "error": f"VCD trace not found for '{raw_path}'."})
+    top_n = max(1, min(50, int(args.get("top_n") or 15)))
+    from routes.vcd_routes import _get_index
+
+    def _run() -> dict:
+        idx = _get_index(abs_vcd)
+        return {"file": os.path.relpath(abs_vcd, ctx.project_root), **idx.get_summary(top_n=top_n)}
+
+    data = await asyncio.to_thread(_run)
+    return _json_result(data)
+
+
+async def _tool_vcd_inspect_cycles(args: dict, ctx: ToolContext) -> str:
+    raw_path = str(args.get("path", "")).strip()
+    abs_vcd = _resolve_vcd_path(raw_path, ctx)
+    if not abs_vcd:
+        return json.dumps({"success": False, "error": f"VCD trace not found for '{raw_path}'."})
+
+    start = int(args.get("start") or 0)
+    end = int(args.get("end") if args.get("end") is not None else start + 20)
+    if end < start:
+        end = start
+    if end - start > 100:
+        end = start + 100
+
+    types_raw = args.get("types")
+    from routes.vcd_routes import ALL_EVENT_TYPES, _get_index
+    allowed_types = None
+    if types_raw:
+        allowed_types = {t.strip() for t in str(types_raw).split(",") if t.strip() in ALL_EVENT_TYPES}
+
+    def _run() -> dict:
+        idx = _get_index(abs_vcd)
+        cycles = idx.read_cycles_filtered(
+            start,
+            end,
+            router=args.get("router"),
+            flit=args.get("flit"),
+            pkt=args.get("pkt"),
+            allowed_types=allowed_types,
+            stalls_only=bool(args.get("stalls_only", False)),
+        )
+        return {
+            "file": os.path.relpath(abs_vcd, ctx.project_root),
+            "range": [start, end],
+            "cycleCount": len(cycles),
+            "cycles": cycles,
+        }
+
+    data = await asyncio.to_thread(_run)
+    return _json_result(
+        data,
+        "Narrow start/end (10-25 cycles) or pass router, flit, types, or stalls_only=true.",
+    )
+
+
+async def _tool_vcd_trace_flit(args: dict, ctx: ToolContext) -> str:
+    raw_path = str(args.get("path", "")).strip()
+    abs_vcd = _resolve_vcd_path(raw_path, ctx)
+    if not abs_vcd:
+        return json.dumps({"success": False, "error": f"VCD trace not found for '{raw_path}'."})
+    flit = args.get("flit")
+    pkt = args.get("pkt")
+    if flit is None and pkt is None:
+        return json.dumps({"success": False, "error": "Provide either 'flit' or 'pkt' to trace."})
+    max_cycles = max(1, min(500, int(args.get("max_cycles") or 200)))
+    from routes.vcd_routes import _get_index
+
+    def _run() -> dict:
+        idx = _get_index(abs_vcd)
+        trace = idx.get_flit_trace(flit=flit, pkt=pkt, max_cycles=max_cycles)
+        return {"file": os.path.relpath(abs_vcd, ctx.project_root), **trace}
+
+    data = await asyncio.to_thread(_run)
+    return _json_result(data)
+
+
+async def _tool_load_skill(args: dict, ctx: ToolContext) -> str:
+    name = os.path.basename(str(args.get("name", "")).strip())
+    if not name or name in {".", ".."}:
+        return json.dumps({"error": "Missing required parameter: name"})
+
+    def _read_skill() -> str | None:
+        for base in (ctx.user_dir, os.path.join(ctx.project_root, "agent")):
+            skills_root = os.path.join(base, "skills")
+            skill_path = os.path.join(skills_root, name, "SKILL.md")
+            if _is_within(skill_path, skills_root) and os.path.isfile(skill_path):
+                with open(skill_path, "r", encoding="utf-8") as f:
+                    return f.read()
+        return None
+
+    content = await asyncio.to_thread(_read_skill)
+    if content is not None:
+        return _truncate_text(content, hint="Skill document truncated to fit context limit.")
+    return json.dumps({"error": f"Skill '{name}' not found."})
+
+
+# ---------------------------------------------------------------------------
+# OpenAI-format tool registry
+# ---------------------------------------------------------------------------
+
+TOOL_SPECS: list[tuple[dict, Any]] = [
+    (
+        {
+            "type": "function",
+            "function": {
+                "name": "file_open",
+                "description": "Opens a file in the user's UI editor tab for preview/approval.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "filepath": {"type": "string", "description": "Path to file (e.g. 'configs/mesh4x4.cfg')."},
+                    },
+                    "required": ["filepath"],
+                },
+            },
+        },
+        _tool_file_open,
+    ),
+    (
+        {
+            "type": "function",
+            "function": {
+                "name": "run_simulation",
+                "description": "Creates a run_XX_<descriptor> folder, stages config.cfg, runs BookSim, and returns parsed KPI metrics or failure logs.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "config_filepath": {"type": "string", "description": "Path to prepared .cfg file (e.g. 'configs/mesh4x4.cfg')."},
+                        "run_descriptor": {"type": "string", "description": "Short descriptor for the run folder (e.g. 'mesh4x4_uniform')."},
+                    },
+                    "required": ["config_filepath", "run_descriptor"],
+                },
+            },
+        },
+        _tool_run_simulation,
+    ),
+    (
+        {
+            "type": "function",
+            "function": {
+                "name": "vcd_summary",
+                "description": "Returns a compact summary of a .vcd/.vcd.gz trace (topology, cycle range, busiest cycles, stall hotspots, peak VC occupancy). Call this first before inspecting cycles.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path to .vcd/.vcd.gz file or run folder (e.g. 'run_01_mesh')."},
+                        "top_n": {"type": "integer", "description": "Number of busiest cycles (1-50, default 15)."},
+                    },
+                    "required": ["path"],
+                },
+            },
+        },
+        _tool_vcd_summary,
+    ),
+    (
+        {
+            "type": "function",
+            "function": {
+                "name": "vcd_inspect_cycles",
+                "description": "Queries a narrow cycle window (<=100 cycles) from a .vcd/.vcd.gz trace with optional router, flit, pkt, types, and stalls_only filters.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "start": {"type": "integer"},
+                        "end": {"type": "integer"},
+                        "router": {"type": "integer"},
+                        "flit": {"type": "integer"},
+                        "pkt": {"type": "integer"},
+                        "types": {"type": "string", "description": "Comma-separated: links,router_in,vc_occ,gen,vc_state,pipeline,xbar,credits,inject,eject,exp_in,exp_out"},
+                        "stalls_only": {"type": "boolean"},
+                    },
+                    "required": ["path", "start", "end"],
+                },
+            },
+        },
+        _tool_vcd_inspect_cycles,
+    ),
+    (
+        {
+            "type": "function",
+            "function": {
+                "name": "vcd_trace_flit",
+                "description": "Traces a specific flit or packet through the network, returning timed router hops and per-cycle events.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "flit": {"type": "integer"},
+                        "pkt": {"type": "integer"},
+                        "max_cycles": {"type": "integer"},
+                    },
+                    "required": ["path"],
+                },
+            },
+        },
+        _tool_vcd_trace_flit,
+    ),
+    (
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Reads lines from a text file (logs, configs, C++ source, docs). Never use on .vcd/.vcd.gz files.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "start_line": {"type": "integer"},
+                        "end_line": {"type": "integer"},
+                    },
+                    "required": ["path"],
+                },
+            },
+        },
+        _tool_read_file,
+    ),
+    (
+        {
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "description": "Writes a file in the user workspace (e.g. 'configs/mesh4x4.cfg' or 'booksim/src/...').",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"},
+                    },
+                    "required": ["path", "content"],
+                },
+            },
+        },
+        _tool_write_file,
+    ),
+    (
+        {
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "description": "Replaces an exact text snippet inside an existing file in the user workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "old_text": {"type": "string"},
+                        "new_text": {"type": "string"},
+                    },
+                    "required": ["path", "old_text", "new_text"],
+                },
+            },
+        },
+        _tool_edit_file,
+    ),
+    (
+        {
+            "type": "function",
+            "function": {
+                "name": "list_dir",
+                "description": "Lists files and folders inside the session directory, configs, or booksim source.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                    },
+                },
+            },
+        },
+        _tool_list_dir,
+    ),
+    (
+        {
+            "type": "function",
+            "function": {
+                "name": "grep_search",
+                "description": "Searches text across the user's BookSim codebase or session logs using ripgrep.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "path": {"type": "string"},
+                    },
+                    "required": ["query"],
+                },
+            },
+        },
+        _tool_grep_search,
+    ),
+    (
+        {
+            "type": "function",
+            "function": {
+                "name": "exec_cmd",
+                "description": "Runs allowlisted build/inspection commands ('make', 'make clean', 'make -jN', or read-only 'git status/diff/log/branch/show') inside the user's booksim workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "cwd": {"type": "string"},
+                        "timeout_sec": {"type": "integer"},
+                    },
+                    "required": ["command"],
+                },
+            },
+        },
+        _tool_exec_cmd,
+    ),
+    (
+        {
+            "type": "function",
+            "function": {
+                "name": "load_skill",
+                "description": "Loads detailed workflow instructions for a specialized skill (e.g. 'vcd-analysis').",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                    },
+                    "required": ["name"],
+                },
+            },
+        },
+        _tool_load_skill,
+    ),
+]
+
+TOOL_DEFINITIONS = [spec for spec, _ in TOOL_SPECS]
+_TOOL_HANDLERS = {spec["function"]["name"]: fn for spec, fn in TOOL_SPECS}
+DEFAULT_TOOL_TIMEOUT_SEC = 60.0
+_TOOL_TIMEOUTS = {
+    "run_simulation": 310.0,
+    "exec_cmd": 190.0,
+}
+
+
+async def execute_tool(
+    name: str, arguments_json: str, ctx: ToolContext, *, timeout_sec: float | None = None
+) -> tuple[str, dict, bool]:
+    """Parse tool arguments, execute handler, and return (result_str, parsed_args, is_error)."""
+    try:
+        parsed_args = json.loads(arguments_json) if arguments_json else {}
+        if not isinstance(parsed_args, dict):
+            return (
+                json.dumps({"error": f"Tool '{name}' arguments must be a JSON object."}),
+                {},
+                True,
+            )
+    except json.JSONDecodeError as exc:
+        err = {"error": f"Invalid JSON arguments for tool '{name}': {exc}"}
+        return json.dumps(err), {}, True
+
+    handler = _TOOL_HANDLERS.get(name)
+    if not handler:
+        return json.dumps({"error": f"Unknown tool: {name}"}), parsed_args, True
+
+    effective_timeout = timeout_sec if timeout_sec is not None else _TOOL_TIMEOUTS.get(name, DEFAULT_TOOL_TIMEOUT_SEC)
+    try:
+        output = await asyncio.wait_for(handler(parsed_args, ctx), timeout=effective_timeout)
+        is_error = False
+        try:
+            maybe = json.loads(output)
+            if isinstance(maybe, dict) and (maybe.get("success") is False or ("error" in maybe and "success" not in maybe)):
+                is_error = True
+        except Exception:
+            pass
+        return output, parsed_args, is_error
+    except asyncio.TimeoutError:
+        return (
+            json.dumps({"error": f"Tool '{name}' timed out after {effective_timeout:g}s"}),
+            parsed_args,
+            True,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.exception(f"Tool '{name}' failed")
+        return json.dumps({"error": f"Tool '{name}' raised {type(exc).__name__}: {exc}"}), parsed_args, True
+

@@ -1,0 +1,1068 @@
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from agent_harness.harness import AgentHarness
+from agent_harness.tools import ToolContext, execute_tool
+
+
+class _DummyManager:
+    def __init__(self, chat_db, client_id="alice:sess-1"):
+        self.active_connections = {client_id: [object()]}
+        self.sent = []
+        self.app = SimpleNamespace(state=SimpleNamespace(chat_db=chat_db))
+
+    async def send_personal_message(self, message, client_id):
+        self.sent.append((client_id, message))
+
+    async def send_to_user(self, username, message):
+        self.sent.append((username, message))
+
+
+@pytest.mark.asyncio
+async def test_harness_react_loop_streams_thinking_tools_and_final_reply(
+    test_db, tmp_path, monkeypatch
+):
+    user_id = test_db.add_user("alice", "pw")
+    test_db.create_session("sess-1", user_id, title="MeshStudy")
+    manager = _DummyManager(test_db, client_id="alice:sess-1")
+    busy = set()
+
+    call_count = 0
+
+    async def fake_stream(messages, tools, model, thinking_level):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            yield {"type": "thinking_delta", "delta": "Need to inspect directory first."}
+            yield {"type": "text_delta", "delta": "Checking workspace."}
+            yield {
+                "type": "tool_calls",
+                "calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps({
+                                "path": "configs/mesh4x4.cfg",
+                                "content": "topology = mesh;\nk = 4;\nn = 2;\n",
+                            }),
+                        },
+                    }
+                ],
+            }
+            yield {"type": "finish", "finish_reason": "tool_calls"}
+        else:
+            # Verify tool result was appended cleanly to conversation context
+            assert messages[-1]["role"] == "tool"
+            assert messages[-1]["tool_call_id"] == "call_1"
+            yield {"type": "thinking_delta", "delta": "Config is ready."}
+            yield {"type": "text_delta", "delta": "Created configs/mesh4x4.cfg."}
+            yield {"type": "finish", "finish_reason": "stop"}
+
+    harness = AgentHarness(stream_fn=fake_stream)
+    monkeypatch.setattr(harness, "_project_root", str(tmp_path))
+    monkeypatch.setattr("agent_harness.harness.init_user_booksim", lambda u: "")
+    monkeypatch.setattr("agent_harness.harness.checkpoint_commit", lambda *a, **kw: {})
+
+    # Create minimal booksim stub so init/prompt doesn't fail
+    (tmp_path / "agent").mkdir()
+    (tmp_path / "agent" / "SOUL.md").write_text("You are Bookin.", encoding="utf-8")
+
+    task = await harness.start_run(
+        message="Create a 4x4 mesh config",
+        session_id="sess-1",
+        username="alice",
+        manager=manager,
+        chat_db=test_db,
+        busy_sessions=busy,
+    )
+    await task
+
+    assert "alice:sess-1" not in busy
+    cfg_file = tmp_path / "logs" / "alice" / "MeshStudy" / "configs" / "mesh4x4.cfg"
+    assert cfg_file.is_file()
+    assert "topology = mesh;" in cfg_file.read_text(encoding="utf-8")
+
+    history = test_db.get_history("sess-1")
+    assert [m["sender"] for m in history] == [
+        "thinking",
+        "thinking",
+        "tool",
+        "thinking",
+        "agent",
+    ]
+    assert history[0]["message"] == "Need to inspect directory first."
+    assert history[1]["message"] == "Checking workspace."
+    tool_rec = json.loads(history[2]["message"])
+    assert tool_rec["toolCallId"] == "call_1"
+    assert tool_rec["status"] == "completed"
+    assert history[4]["message"] == "Created configs/mesh4x4.cfg."
+
+    ws_types = [msg["type"] for _, msg in manager.sent]
+    assert "thinking" in ws_types
+    assert "gateway_log" in ws_types
+    assert "chunk" in ws_types
+    done_msgs = [msg for _, msg in manager.sent if msg.get("type") == "done"]
+    assert done_msgs[-1]["finalText"] == "Created configs/mesh4x4.cfg."
+
+
+@pytest.mark.asyncio
+async def test_harness_abort_cancels_active_task_and_unlocks(test_db, tmp_path, monkeypatch):
+    user_id = test_db.add_user("bob", "pw")
+    test_db.create_session("sess-2", user_id, title="AbortTest")
+    manager = _DummyManager(test_db, client_id="bob:sess-2")
+    busy = set()
+
+    started = asyncio.Event()
+
+    async def slow_stream(messages, tools, model, thinking_level):
+        started.set()
+        await asyncio.sleep(10)
+        yield {"type": "text_delta", "delta": "never"}
+
+    harness = AgentHarness(stream_fn=slow_stream)
+    monkeypatch.setattr(harness, "_project_root", str(tmp_path))
+    monkeypatch.setattr("agent_harness.harness.init_user_booksim", lambda u: "")
+
+    await harness.start_run(
+        message="Run something long",
+        session_id="sess-2",
+        username="bob",
+        manager=manager,
+        chat_db=test_db,
+        busy_sessions=busy,
+    )
+    await started.wait()
+    assert "bob:sess-2" in busy
+
+    aborted = await harness.abort("bob", "sess-2", manager)
+    assert aborted is True
+    assert "bob:sess-2" not in busy
+    assert any(msg.get("type") == "aborted" for _, msg in manager.sent)
+
+
+@pytest.mark.asyncio
+async def test_tools_guardrails_and_path_isolation(tmp_path):
+    ctx = ToolContext(
+        username="alice",
+        session_id="sess-1",
+        session_title="Study",
+        manager=None,
+        chat_db=None,
+        compound_key="alice:sess-1",
+        project_root=str(tmp_path),
+    )
+    (tmp_path / "logs" / "alice" / "Study").mkdir(parents=True)
+    (tmp_path / "logs" / "bob").mkdir(parents=True)
+    (tmp_path / "logs" / "bob" / "secret.txt").write_text("top secret", encoding="utf-8")
+
+    # Destructive command blocked
+    res_str, _, is_err = await execute_tool(
+        "exec_cmd", json.dumps({"command": "rm -rf configs/"}), ctx
+    )
+    assert is_err is True
+    assert "not permitted" in res_str
+
+    # Cross-user path read blocked
+    res_read, _, is_err_read = await execute_tool(
+        "read_file", json.dumps({"path": "logs/bob/secret.txt"}), ctx
+    )
+    assert is_err_read is True
+    assert "File not found" in res_read
+
+    # Write + edit within user session works
+    _, _, err_w = await execute_tool(
+        "write_file",
+        json.dumps({"path": "configs/test.cfg", "content": "k = 4;\nn = 2;\n"}),
+        ctx,
+    )
+    assert err_w is False
+
+    _, _, err_e = await execute_tool(
+        "edit_file",
+        json.dumps({"path": "configs/test.cfg", "old_text": "k = 4;", "new_text": "k = 8;"}),
+        ctx,
+    )
+    assert err_e is False
+    assert "k = 8;" in (tmp_path / "logs" / "alice" / "Study" / "configs" / "test.cfg").read_text()
+
+
+@pytest.mark.asyncio
+async def test_tools_block_midpath_traversal_and_symlink_escape(tmp_path):
+    ctx = ToolContext(
+        username="alice",
+        session_id="sess-1",
+        session_title="Study",
+        manager=None,
+        chat_db=None,
+        compound_key="alice:sess-1",
+        project_root=str(tmp_path),
+    )
+    (tmp_path / "logs" / "alice" / "Study" / "configs").mkdir(parents=True)
+    (tmp_path / "logs" / "bob").mkdir(parents=True)
+    (tmp_path / "docs").mkdir()
+    (tmp_path / ".env").write_text("NVIDIA_API_KEY=secret-key\n", encoding="utf-8")
+    (tmp_path / "logs" / "bob" / "secret.txt").write_text("bob-secret", encoding="utf-8")
+    (tmp_path / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+
+    # Symlink inside user's session pointing to .env outside workspace
+    symlink_escape = tmp_path / "logs" / "alice" / "Study" / "leak.txt"
+    symlink_escape.symlink_to(tmp_path / ".env")
+    dir_escape = tmp_path / "logs" / "alice" / "Study" / "escape_dir"
+    dir_escape.symlink_to(tmp_path)
+
+    # Mid-path '..' traversal escapes must be blocked
+    for bad_path in (
+        "docs/../.env",
+        "booksim/../.env",
+        "configs/../../.env",
+        "docs/../logs/bob/secret.txt",
+        "leak.txt",
+        "escape_dir/.env",
+    ):
+        res, _, is_err = await execute_tool("read_file", json.dumps({"path": bad_path}), ctx)
+        assert is_err is True, f"Expected error for {bad_path}, got: {res}"
+        assert "secret-key" not in res
+        assert "bob-secret" not in res
+
+    # Writing through symlink escape or mid-path '..' must be blocked
+    for bad_write in ("leak.txt", "escape_dir/.env", "configs/../../.env"):
+        res_w, _, err_w = await execute_tool(
+            "write_file",
+            json.dumps({"path": bad_write, "content": "overwritten"}),
+            ctx,
+        )
+        assert err_w is True, f"Expected write error for {bad_write}, got: {res_w}"
+    assert "NVIDIA_API_KEY=secret-key" in (tmp_path / ".env").read_text(encoding="utf-8")
+
+    # Valid docs/ read still works
+    ok_res, _, ok_err = await execute_tool("read_file", json.dumps({"path": "docs/guide.md"}), ctx)
+    assert ok_err is False
+    assert "# Guide" in ok_res
+
+    # grep_search rejects disallowed paths instead of falling back silently
+    grep_res, _, grep_err = await execute_tool(
+        "grep_search", json.dumps({"query": "NVIDIA_API_KEY", "path": "docs/../.env"}), ctx
+    )
+    assert grep_err is True
+    assert "not accessible" in grep_res
+
+    # load_skill rejects '..'
+    skill_res, _, skill_err = await execute_tool("load_skill", json.dumps({"name": ".."}), ctx)
+    assert skill_err is True
+    assert "Missing required parameter" in skill_res
+
+
+@pytest.mark.asyncio
+async def test_exec_cmd_allowlist_and_secret_stripping(tmp_path, monkeypatch):
+    ctx = ToolContext(
+        username="alice",
+        session_id="sess-1",
+        session_title="Study",
+        manager=None,
+        chat_db=None,
+        compound_key="alice:sess-1",
+        project_root=str(tmp_path),
+    )
+    booksim_src = tmp_path / "logs" / "alice" / "booksim" / "src"
+    booksim_src.mkdir(parents=True)
+    (booksim_src / "Makefile").write_text(
+        "all:\n\t@echo \"built:key=$${NVIDIA_API_KEY:-unset}:jwt=$${JWT_SECRET_KEY:-unset}\"\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "logs" / "alice" / "Study").mkdir(parents=True)
+
+    monkeypatch.setenv("NVIDIA_API_KEY", "super-secret-nvidia")
+    monkeypatch.setenv("JWT_SECRET_KEY", "super-secret-jwt")
+
+    # Arbitrary binaries, shell metacharacters, make overrides, and mutating git subcommands are blocked
+    for bad_cmd in (
+        "cat ../../.env",
+        "python3 -c 'print(1)'",
+        "make; id",
+        "make && id",
+        "make SHELL=/bin/sh",
+        "make -f /tmp/evil.mk",
+        "git -c core.pager=cat status",
+        "git push origin main",
+        "git branch -D main",
+    ):
+        res, _, is_err = await execute_tool("exec_cmd", json.dumps({"command": bad_cmd}), ctx)
+        assert is_err is True, f"Expected block for {bad_cmd}, got: {res}"
+        assert "not permitted" in res
+
+    # make outside booksim workspace is blocked
+    res_cwd, _, err_cwd = await execute_tool(
+        "exec_cmd", json.dumps({"command": "make", "cwd": "configs"}), ctx
+    )
+    assert err_cwd is True
+    assert "not permitted" in res_cwd
+
+    # Allowlisted make runs cleanly inside user's booksim/src with sensitive env vars stripped
+    res_ok, _, err_ok = await execute_tool("exec_cmd", json.dumps({"command": "make -j2"}), ctx)
+    assert err_ok is False
+    parsed = json.loads(res_ok)
+    assert parsed["success"] is True
+    assert "built:key=unset:jwt=unset" in parsed["stdout"]
+
+
+@pytest.mark.asyncio
+async def test_nvidia_stream_parses_reasoning_text_and_tool_calls(monkeypatch):
+    from agent_harness.nvidia_client import stream_chat_completion
+
+    sse_lines = [
+        'data: {"choices":[{"delta":{"reasoning_content":"Thinking..."}}]}',
+        'data: {"choices":[{"delta":{"content":"Working on it."}}]}',
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc_1","function":{"name":"vcd_summary","arguments":"{\\"path\\":"}}]}}]}',
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"run_01\\"}"}}]},"finish_reason":"tool_calls"}]}',
+        "data: [DONE]",
+    ]
+
+    class _FakeResp:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aiter_lines(self):
+            for line in sse_lines:
+                yield line
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, method, url, headers=None, json=None):
+            return _FakeResp()
+
+    monkeypatch.setattr("agent_harness.nvidia_client.httpx.AsyncClient", _FakeClient)
+
+    events = []
+    async for evt in stream_chat_completion(
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[],
+        model="nvidia/nemotron-3-ultra-550b-a55b",
+        thinking_level="medium",
+        api_key="test-key",
+    ):
+        events.append(evt)
+
+    assert events == [
+        {"type": "thinking_delta", "delta": "Thinking..."},
+        {"type": "text_delta", "delta": "Working on it."},
+        {
+            "type": "tool_calls",
+            "calls": [
+                {
+                    "id": "tc_1",
+                    "type": "function",
+                    "function": {"name": "vcd_summary", "arguments": '{"path":"run_01"}'},
+                }
+            ],
+        },
+        {"type": "finish", "finish_reason": "tool_calls"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_harness_rejects_concurrent_start_run_atomically(test_db, tmp_path, monkeypatch):
+    from agent_harness.harness import SessionBusyError
+
+    user_id = test_db.add_user("carol", "pw")
+    test_db.create_session("sess-race", user_id, title="RaceStudy")
+    manager = _DummyManager(test_db, client_id="carol:sess-race")
+    busy = set()
+    gate = asyncio.Event()
+
+    async def gated_stream(messages, tools, model, thinking_level):
+        await gate.wait()
+        yield {"type": "text_delta", "delta": "done"}
+        yield {"type": "finish", "finish_reason": "stop"}
+
+    harness = AgentHarness(stream_fn=gated_stream)
+    monkeypatch.setattr(harness, "_project_root", str(tmp_path))
+
+    async def slow_ensure(username):
+        await asyncio.sleep(0.05)
+        d = tmp_path / "logs" / username
+        d.mkdir(parents=True, exist_ok=True)
+        return str(d)
+
+    monkeypatch.setattr(harness, "ensure_user_workspace", slow_ensure)
+
+    r1, r2 = await asyncio.gather(
+        harness.start_run(
+            message="first",
+            session_id="sess-race",
+            username="carol",
+            manager=manager,
+            chat_db=test_db,
+            busy_sessions=busy,
+            persist_user_message=True,
+        ),
+        harness.start_run(
+            message="second",
+            session_id="sess-race",
+            username="carol",
+            manager=manager,
+            chat_db=test_db,
+            busy_sessions=busy,
+            persist_user_message=True,
+        ),
+        return_exceptions=True,
+    )
+
+    tasks = [r for r in (r1, r2) if isinstance(r, asyncio.Task)]
+    errors = [r for r in (r1, r2) if isinstance(r, SessionBusyError)]
+    assert len(tasks) == 1
+    assert len(errors) == 1
+
+    gate.set()
+    await tasks[0]
+    assert "carol:sess-race" not in busy
+
+    history = test_db.get_history("sess-race")
+    user_msgs = [m["message"] for m in history if m["sender"] == "user"]
+    assert user_msgs == ["first"]
+
+
+def test_chat_endpoint_returns_409_when_session_busy(client, auth_headers):
+    from unittest.mock import AsyncMock
+    from agent_harness.harness import SessionBusyError
+    from main import app
+
+    sess_resp = client.post("/sessions", json={"title": "BusyChat"}, headers=auth_headers)
+    assert sess_resp.status_code == 200
+    session_id = sess_resp.json()["id"]
+
+    app.state.agent_harness.start_run = AsyncMock(side_effect=SessionBusyError("Busy"))
+    resp = client.post(
+        "/chat",
+        json={"session_id": session_id, "message": "hello"},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 409
+    assert app.state.chat_db.get_history(session_id) == []
+
+
+def test_websocket_rejects_unowned_session(client, auth_headers):
+    from starlette.websockets import WebSocketDisconnect
+
+    create_resp = client.post("/sessions", json={"title": "OwnerWS"}, headers=auth_headers)
+    assert create_resp.status_code == 200
+    session_id = create_resp.json()["id"]
+
+    client.post("/register", json={"username": "ws_intruder", "password": "pw"})
+    other_token = client.post("/login", json={"username": "ws_intruder", "password": "pw"}).json()["access_token"]
+
+    with client.websocket_connect(f"/ws/{session_id}?token={other_token}") as ws:
+        err_msg = json.loads(ws.receive_text())
+        assert err_msg["type"] == "error"
+        assert "Forbidden" in err_msg["message"]
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws.receive_text()
+        assert exc_info.value.code == 1008
+
+
+def test_build_messages_coalesces_and_preserves_user_first(test_db, monkeypatch):
+    import agent_harness.harness as harness_mod
+
+    user_id = test_db.add_user("dave", "pw")
+    test_db.create_session("sess-hist", user_id, title="HistTest")
+    test_db.add_message("sess-hist", "agent", "Welcome")
+    test_db.add_message("sess-hist", "user", "Q1 " + ("a" * 300))
+    test_db.add_message("sess-hist", "agent", "A1")
+    test_db.add_message("sess-hist", "agent", "A1 extra")  # consecutive assistant
+    test_db.add_message("sess-hist", "user", "Q2")
+
+    monkeypatch.setattr(harness_mod, "MAX_HISTORY_CHARS", 50)
+    h = AgentHarness()
+    msgs = h._build_messages(test_db, "sess-hist", "SYS", "Q2")
+    assert msgs[0] == {"role": "system", "content": "SYS"}
+    assert msgs[1]["role"] == "user"
+    assert msgs[-1] == {"role": "user", "content": "Q2"}
+
+
+def test_compact_messages_preserves_tool_call_pairs():
+    sys_msg = {"role": "system", "content": "S" * 100}
+    prior_user = {"role": "user", "content": "old question " + ("x" * 200)}
+    prior_asst = {"role": "assistant", "content": "old answer " + ("y" * 200)}
+    cur_user = {"role": "user", "content": "current task"}
+
+    step1_asst = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
+    }
+    step1_tool = {"role": "tool", "tool_call_id": "c1", "content": "T1 " * 400}
+
+    step2_asst = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
+    }
+    step2_tool = {"role": "tool", "tool_call_id": "c2", "content": "T2 " * 100}
+
+    messages = [sys_msg, prior_user, prior_asst, cur_user, step1_asst, step1_tool, step2_asst, step2_tool]
+    compacted = AgentHarness._compact_messages_for_step(messages, max_chars=900)
+
+    assert compacted[0] == sys_msg
+    assert any(m.get("content") == "current task" for m in compacted)
+    # Every assistant tool_call in compacted has its matching tool_call_id response
+    expected_ids = {
+        tc["id"]
+        for m in compacted
+        if m.get("role") == "assistant"
+        for tc in (m.get("tool_calls") or [])
+    }
+    actual_ids = {m["tool_call_id"] for m in compacted if m.get("role") == "tool"}
+    assert expected_ids == actual_ids
+    assert "c2" in actual_ids
+    assert sum(AgentHarness._message_char_len(m) for m in compacted) <= 900
+
+
+@pytest.mark.asyncio
+async def test_run_simulation_does_not_block_event_loop_on_booksim_lock(tmp_path):
+    import threading
+    from models.booksim_git import get_user_booksim_lock
+
+    ctx = ToolContext(
+        username="lock_tester",
+        session_id="sess-lock",
+        session_title="LockStudy",
+        manager=None,
+        chat_db=None,
+        compound_key="lock_tester:sess-lock",
+        project_root=str(tmp_path),
+    )
+    cfg_dir = tmp_path / "logs" / "lock_tester" / "LockStudy" / "configs"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "mesh.cfg").write_text("topology = mesh;\n", encoding="utf-8")
+
+    # Provide a tiny executable stub for booksim
+    bin_dir = tmp_path / "logs" / "lock_tester" / "booksim" / "src"
+    bin_dir.mkdir(parents=True)
+    stub = bin_dir / "booksim"
+    stub.write_text("#!/bin/sh\necho 'Total run time 0.1'\n", encoding="utf-8")
+    stub.chmod(0o755)
+
+    lock = get_user_booksim_lock("lock_tester")
+    held = threading.Event()
+    release = threading.Event()
+
+    def _hold_lock():
+        with lock:
+            held.set()
+            release.wait(timeout=2.0)
+
+    t = threading.Thread(target=_hold_lock)
+    t.start()
+    held.wait(timeout=2.0)
+
+    sim_task = asyncio.create_task(
+        execute_tool(
+            "run_simulation",
+            json.dumps({"config_filepath": "configs/mesh.cfg", "run_descriptor": "nonblock"}),
+            ctx,
+        )
+    )
+    # Event loop stays responsive while background thread holds RLock
+    await asyncio.sleep(0.05)
+    assert not sim_task.done()
+
+    release.set()
+    t.join(timeout=2.0)
+    res_str, _, is_err = await sim_task
+    assert is_err is False
+    assert json.loads(res_str)["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_exec_cmd_cancellation_kills_process_group(tmp_path):
+    import os
+    import signal
+
+    ctx = ToolContext(
+        username="alice",
+        session_id="sess-pg",
+        session_title="PgStudy",
+        manager=None,
+        chat_db=None,
+        compound_key="alice:sess-pg",
+        project_root=str(tmp_path),
+    )
+    booksim_src = tmp_path / "logs" / "alice" / "booksim" / "src"
+    booksim_src.mkdir(parents=True)
+    pid_file = booksim_src / "child.pid"
+    (booksim_src / "Makefile").write_text(
+        f"all:\n\t@sh -c 'sleep 30 & echo $$! > {pid_file}; wait'\n",
+        encoding="utf-8",
+    )
+
+    task = asyncio.create_task(execute_tool("exec_cmd", json.dumps({"command": "make"}), ctx))
+    for _ in range(50):
+        if pid_file.is_file() and pid_file.read_text().strip():
+            break
+        await asyncio.sleep(0.05)
+
+    assert pid_file.is_file()
+    child_pid = int(pid_file.read_text().strip())
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    await asyncio.sleep(0.05)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+
+@pytest.mark.asyncio
+async def test_harness_abort_mid_tool_finalizes_db_tool_record(test_db, tmp_path, monkeypatch):
+    user_id = test_db.add_user("eve", "pw")
+    test_db.create_session("sess-midtool", user_id, title="MidTool")
+    manager = _DummyManager(test_db, client_id="eve:sess-midtool")
+    busy = set()
+    tool_started = asyncio.Event()
+
+    async def tool_stream(messages, tools, model, thinking_level):
+        yield {
+            "type": "tool_calls",
+            "calls": [
+                {
+                    "id": "call_mid",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path":"a.txt"}'},
+                }
+            ],
+        }
+        yield {"type": "finish", "finish_reason": "tool_calls"}
+
+    async def slow_execute_tool(name, args_raw, ctx):
+        tool_started.set()
+        await asyncio.sleep(10)
+        return "{}", {}, False
+
+    monkeypatch.setattr("agent_harness.harness.execute_tool", slow_execute_tool)
+
+    harness = AgentHarness(stream_fn=tool_stream)
+    monkeypatch.setattr(harness, "_project_root", str(tmp_path))
+    monkeypatch.setattr("agent_harness.harness.init_user_booksim", lambda u: "")
+
+    await harness.start_run(
+        message="Run tool",
+        session_id="sess-midtool",
+        username="eve",
+        manager=manager,
+        chat_db=test_db,
+        busy_sessions=busy,
+    )
+    await tool_started.wait()
+    aborted = await harness.abort("eve", "sess-midtool", manager)
+    assert aborted is True
+
+    history = test_db.get_history("sess-midtool")
+    tool_rows = [json.loads(m["message"]) for m in history if m["sender"] == "tool"]
+    assert len(tool_rows) == 1
+    assert tool_rows[0]["toolCallId"] == "call_mid"
+    assert tool_rows[0]["phase"] == "result"
+    assert tool_rows[0]["status"] == "failed"
+    assert tool_rows[0]["isError"] is True
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_enforces_per_tool_timeout(tmp_path, monkeypatch):
+    import agent_harness.tools as tools_mod
+
+    ctx = ToolContext(
+        username="alice",
+        session_id="sess-to",
+        session_title="ToStudy",
+        manager=None,
+        chat_db=None,
+        compound_key="alice:sess-to",
+        project_root=str(tmp_path),
+    )
+
+    async def slow_handler(args, c):
+        await asyncio.sleep(5)
+        return "{}"
+
+    monkeypatch.setitem(tools_mod._TOOL_HANDLERS, "read_file", slow_handler)
+    res_str, _, is_err = await execute_tool(
+        "read_file", json.dumps({"path": "a.txt"}), ctx, timeout_sec=0.05
+    )
+    assert is_err is True
+    assert "timed out" in res_str
+
+
+@pytest.mark.asyncio
+async def test_harness_circuit_breaks_repeated_identical_failures(test_db, tmp_path, monkeypatch):
+    user_id = test_db.add_user("frank", "pw")
+    test_db.create_session("sess-cb", user_id, title="CBTest")
+    manager = _DummyManager(test_db, client_id="frank:sess-cb")
+    busy = set()
+    calls = 0
+
+    async def repeating_fail_stream(messages, tools, model, thinking_level):
+        nonlocal calls
+        calls += 1
+        yield {
+            "type": "tool_calls",
+            "calls": [
+                {
+                    "id": f"call_{calls}",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path":"missing.txt"}'},
+                }
+            ],
+        }
+        yield {"type": "finish", "finish_reason": "tool_calls"}
+
+    harness = AgentHarness(stream_fn=repeating_fail_stream)
+    monkeypatch.setattr(harness, "_project_root", str(tmp_path))
+    monkeypatch.setattr("agent_harness.harness.init_user_booksim", lambda u: "")
+
+    task = await harness.start_run(
+        message="Read missing file",
+        session_id="sess-cb",
+        username="frank",
+        manager=manager,
+        chat_db=test_db,
+        busy_sessions=busy,
+    )
+    await task
+
+    assert calls == 3
+    done_msgs = [msg for _, msg in manager.sent if msg.get("type") == "done"]
+    assert "consecutive identical failures" in done_msgs[-1]["finalText"]
+
+
+@pytest.mark.asyncio
+async def test_harness_turn_timeout_stops_gracefully(test_db, tmp_path, monkeypatch):
+    user_id = test_db.add_user("grace", "pw")
+    test_db.create_session("sess-tt", user_id, title="TTTest")
+    manager = _DummyManager(test_db, client_id="grace:sess-tt")
+    busy = set()
+
+    async def slow_stream(messages, tools, model, thinking_level):
+        await asyncio.sleep(2.0)
+        yield {"type": "text_delta", "delta": "late"}
+
+    harness = AgentHarness(stream_fn=slow_stream, turn_timeout_sec=0.05)
+    monkeypatch.setattr(harness, "_project_root", str(tmp_path))
+    monkeypatch.setattr("agent_harness.harness.init_user_booksim", lambda u: "")
+
+    task = await harness.start_run(
+        message="Slow turn",
+        session_id="sess-tt",
+        username="grace",
+        manager=manager,
+        chat_db=test_db,
+        busy_sessions=busy,
+    )
+    await task
+
+    assert "grace:sess-tt" not in busy
+    done_msgs = [msg for _, msg in manager.sent if msg.get("type") == "done"]
+    assert "time limit" in done_msgs[-1]["finalText"]
+
+
+@pytest.mark.asyncio
+async def test_nvidia_stream_retries_on_429_and_reports_length_truncation(test_db, tmp_path, monkeypatch):
+    from agent_harness.nvidia_client import stream_chat_completion
+    import agent_harness.nvidia_client as nc_mod
+
+    attempts = 0
+
+    class _Resp429:
+        status_code = 429
+        headers = {"retry-after": "0"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aread(self):
+            return b"rate limited"
+
+    class _Resp200:
+        status_code = 200
+        headers = {}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aiter_lines(self):
+            yield 'data: {"choices":[{"delta":{"content":"Partial answer"}}]}'
+            yield 'data: {"choices":[{"delta":{},"finish_reason":"length"}]}'
+            yield "data: [DONE]"
+
+    class _RetryClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, method, url, headers=None, json=None):
+            nonlocal attempts
+            attempts += 1
+            return _Resp429() if attempts == 1 else _Resp200()
+
+    async def _fast_sleep(_):
+        return None
+
+    monkeypatch.setattr("agent_harness.nvidia_client.httpx.AsyncClient", _RetryClient)
+    monkeypatch.setattr(nc_mod.asyncio, "sleep", _fast_sleep)
+
+    events = []
+    async for evt in stream_chat_completion(
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[],
+        model="nvidia/nemotron-3-ultra-550b-a55b",
+        thinking_level="medium",
+        api_key="test-key",
+    ):
+        events.append(evt)
+
+    assert attempts == 2
+    assert events[-1] == {"type": "finish", "finish_reason": "length"}
+
+    # Verify harness surfaces truncation note on finish_reason == "length"
+    user_id = test_db.add_user("heidi", "pw")
+    test_db.create_session("sess-len", user_id, title="LenTest")
+    manager = _DummyManager(test_db, client_id="heidi:sess-len")
+    busy = set()
+
+    async def len_stream(messages, tools, model, thinking_level):
+        yield {"type": "text_delta", "delta": "Partial answer"}
+        yield {"type": "finish", "finish_reason": "length"}
+
+    harness = AgentHarness(stream_fn=len_stream)
+    monkeypatch.setattr(harness, "_project_root", str(tmp_path))
+    monkeypatch.setattr("agent_harness.harness.init_user_booksim", lambda u: "")
+
+    task = await harness.start_run(
+        message="Long output",
+        session_id="sess-len",
+        username="heidi",
+        manager=manager,
+        chat_db=test_db,
+        busy_sessions=busy,
+    )
+    await task
+
+    done_msgs = [msg for _, msg in manager.sent if msg.get("type") == "done"]
+    assert "truncated" in done_msgs[-1]["finalText"]
+
+
+def test_websocket_sends_run_state_and_pong_heartbeat(client, auth_headers):
+    from main import app
+
+    create_resp = client.post("/sessions", json={"title": "HeartbeatWS"}, headers=auth_headers)
+    session_id = create_resp.json()["id"]
+    token = auth_headers["Authorization"].split(" ")[1]
+
+    app.state.agent_harness.is_running = lambda key: True
+    with client.websocket_connect(f"/ws/{session_id}?token={token}") as ws:
+        state_msg = json.loads(ws.receive_text())
+        assert state_msg == {"type": "run_state", "running": True}
+
+        ws.send_text(json.dumps({"type": "ping"}))
+        pong_msg = json.loads(ws.receive_text())
+        assert pong_msg == {"type": "pong"}
+
+
+@pytest.mark.asyncio
+async def test_harness_writes_structured_jsonl_trace(test_db, tmp_path, monkeypatch):
+    user_id = test_db.add_user("ivan", "pw")
+    test_db.create_session("sess-trace", user_id, title="TraceStudy")
+    manager = _DummyManager(test_db, client_id="ivan:sess-trace")
+    busy = set()
+    step = 0
+
+    async def traced_stream(messages, tools, model, thinking_level):
+        nonlocal step
+        step += 1
+        if step == 1:
+            yield {
+                "type": "tool_calls",
+                "calls": [
+                    {
+                        "id": "call_tr",
+                        "type": "function",
+                        "function": {"name": "list_dir", "arguments": '{"path": "."}'},
+                    }
+                ],
+            }
+            yield {"type": "finish", "finish_reason": "tool_calls", "usage": {"total_tokens": 42}}
+        else:
+            yield {"type": "text_delta", "delta": "Listed workspace."}
+            yield {"type": "finish", "finish_reason": "stop", "usage": {"total_tokens": 55}}
+
+    harness = AgentHarness(stream_fn=traced_stream)
+    monkeypatch.setattr(harness, "_project_root", str(tmp_path))
+    monkeypatch.setattr("agent_harness.harness.init_user_booksim", lambda u: "")
+    monkeypatch.setattr("agent_harness.harness.checkpoint_commit", lambda *a, **kw: {})
+
+    task = await harness.start_run(
+        message="List files",
+        session_id="sess-trace",
+        username="ivan",
+        manager=manager,
+        chat_db=test_db,
+        busy_sessions=busy,
+    )
+    await task
+
+    trace_file = tmp_path / "logs" / "ivan" / "TraceStudy" / "agent_traces.jsonl"
+    assert trace_file.is_file()
+    records = [json.loads(line) for line in trace_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    events = [r["event"] for r in records]
+    assert events == ["turn_start", "llm_step", "tool_exec", "llm_step", "turn_end"]
+    assert records[1]["usage"] == {"total_tokens": 42}
+    assert records[1]["finish_reason"] == "tool_calls"
+    assert "llm_duration_ms" in records[1]
+    assert records[2]["name"] == "list_dir"
+    assert "duration_ms" in records[2]
+    assert records[4]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_stream_null_index_load_skill_cap_and_static_system_prompt(tmp_path, monkeypatch):
+    from agent_harness.nvidia_client import stream_chat_completion
+    from agent_harness.tools import MAX_OUTPUT_CHARS
+
+    # F-14: index: null in tool_calls delta does not raise TypeError
+    class _NullIdxResp:
+        status_code = 200
+        headers = {}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aiter_lines(self):
+            yield 'data: {"choices":[{"delta":{"tool_calls":[{"index":null,"id":"tc_n","function":{"name":"list_dir","arguments":"{}"}}]}}]}'
+            yield 'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}'
+            yield "data: [DONE]"
+
+    class _NullIdxClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, method, url, headers=None, json=None):
+            return _NullIdxResp()
+
+    monkeypatch.setattr("agent_harness.nvidia_client.httpx.AsyncClient", _NullIdxClient)
+    evts = [
+        e
+        async for e in stream_chat_completion(
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[],
+            model="nvidia/nemotron-3-ultra-550b-a55b",
+            api_key="test-key",
+        )
+    ]
+    assert evts[0]["type"] == "tool_calls"
+    assert evts[0]["calls"][0]["id"] == "tc_n"
+
+    # F-15: load_skill caps huge skill documents
+    skill_dir = tmp_path / "logs" / "alice" / "skills" / "big"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("x" * (MAX_OUTPUT_CHARS + 5000), encoding="utf-8")
+    ctx = ToolContext(
+        username="alice",
+        session_id="s1",
+        session_title="SessA",
+        manager=None,
+        chat_db=None,
+        compound_key="alice:s1",
+        project_root=str(tmp_path),
+    )
+    skill_out, _, skill_err = await execute_tool("load_skill", json.dumps({"name": "big"}), ctx)
+    assert skill_err is False
+    assert len(skill_out) <= MAX_OUTPUT_CHARS
+    assert "truncated" in skill_out
+
+    # F-16: system prompt is invariant across users/sessions; MEMORY.md & session_title go to session context
+    (tmp_path / "agent" / "skills" / "big").mkdir(parents=True)
+    (tmp_path / "agent" / "skills" / "big" / "SKILL.md").write_text("skill", encoding="utf-8")
+    (tmp_path / "agent" / "SOUL.md").write_text("Static soul", encoding="utf-8")
+    (tmp_path / "logs" / "alice" / "MEMORY.md").write_text("Alice private memory", encoding="utf-8")
+    (tmp_path / "logs" / "bob").mkdir(parents=True)
+    (tmp_path / "logs" / "bob" / "MEMORY.md").write_text("Bob private memory", encoding="utf-8")
+
+    h = AgentHarness()
+    monkeypatch.setattr(h, "_project_root", str(tmp_path))
+    sys_a = h._build_system_prompt("alice", "SessionA")
+    sys_b = h._build_system_prompt("bob", "SessionB")
+    assert sys_a == sys_b
+    assert "SessionA" not in sys_a
+    assert "Alice private memory" not in sys_a
+
+    ctx_note = h._build_session_context_note("alice", "SessionA")
+    assert "SessionA" in ctx_note
+    assert "Alice private memory" in ctx_note
+
+
+@pytest.mark.asyncio
+async def test_monitor_simulation_cleans_active_simulations():
+    from routes.simulation_routes import monitor_simulation
+    import io
+
+    class _FakeProc:
+        returncode = 0
+
+        def wait(self):
+            return 0
+
+    class _FakeMgr:
+        async def send_to_user(self, *args, **kwargs):
+            pass
+
+        async def broadcast(self, *args, **kwargs):
+            pass
+
+    active = {"logs/u/s/run_01": {"process": _FakeProc(), "log_file": io.StringIO()}}
+    await monitor_simulation(
+        _FakeProc(),
+        "logs/u/s/run_01",
+        _FakeMgr(),
+        "/nonexistent/sim.log",
+        active["logs/u/s/run_01"]["log_file"],
+        username="u",
+        active_simulations=active,
+    )
+    assert "logs/u/s/run_01" not in active
+
