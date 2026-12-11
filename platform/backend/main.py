@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse
 import asyncio
 from watchdog.observers import Observer
 from chat_history import ChatHistoryDB
-from agent_harness import AgentHarness
+from agent_harness import AgentHarness, close_http_client
 from models.connection_manager import ConnectionManager
 from models.search_engine import SearchEngine
 from models.file_watcher import FileChangeHandler
@@ -65,48 +65,52 @@ async def lifespan(app: FastAPI):
     yield
 
     # ==================== SHUTDOWN ====================
-    # 1. Stop file watcher
-    if hasattr(app.state, "observer"):
-        app.state.observer.stop()
-        app.state.observer.join()
+    try:
+        # 1. Stop file watcher
+        if hasattr(app.state, "observer"):
+            app.state.observer.stop()
+            app.state.observer.join()
 
-    # 2. Terminate running BookSim simulation subprocesses and close logs
-    if hasattr(app.state, "active_simulations"):
-        for sim_info in app.state.active_simulations.values():
-            try:
-                process = sim_info.get("process")
-                log_file = sim_info.get("log_file")
-                if process and process.poll() is None:
-                    process.terminate()
-                    process.wait(timeout=2)
-                if log_file and not log_file.closed:
-                    log_file.close()
-            except Exception as e:
-                print(f"Error cleaning up simulation: {e}")
-        app.state.active_simulations.clear()
-
-    # 3. Cancel any in-flight agent harness tasks
-    if hasattr(app.state, "agent_harness"):
-        for task in list(app.state.agent_harness._active_tasks.values()):
-            task.cancel()
-        for task in list(app.state.agent_harness._active_tasks.values()):
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
-
-    # 4. Gracefully close active frontend client WebSockets
-    if hasattr(app.state, "manager"):
-        for sockets in list(app.state.manager.active_connections.values()):
-            for ws in list(sockets):
+        # 2. Terminate running BookSim simulation subprocesses and close logs
+        if hasattr(app.state, "active_simulations"):
+            for sim_info in app.state.active_simulations.values():
                 try:
-                    await ws.close(code=1001, reason="Server shutting down")
-                except Exception:
-                    pass
-        app.state.manager.active_connections.clear()
+                    process = sim_info.get("process")
+                    log_file = sim_info.get("log_file")
+                    if process and process.poll() is None:
+                        process.terminate()
+                        process.wait(timeout=2)
+                    if log_file and not log_file.closed:
+                        log_file.close()
+                except Exception as e:
+                    print(f"Error cleaning up simulation: {e}")
+            app.state.active_simulations.clear()
 
-    # 5. Clear in-memory VCD cache
-    vcd_routes._vcd_cache.clear()
+        # 3. Cancel any in-flight agent harness tasks
+        if hasattr(app.state, "agent_harness"):
+            for task in list(app.state.agent_harness._active_tasks.values()):
+                task.cancel()
+            for task in list(app.state.agent_harness._active_tasks.values()):
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+
+        # 4. Gracefully close active frontend client WebSockets
+        if hasattr(app.state, "manager"):
+            for sockets in list(app.state.manager.active_connections.values()):
+                for ws in list(sockets):
+                    try:
+                        await ws.close(code=1001, reason="Server shutting down")
+                    except Exception:
+                        pass
+            app.state.manager.active_connections.clear()
+
+        # 5. Clear in-memory VCD cache
+        vcd_routes._vcd_cache.clear()
+    finally:
+        # 6. Always close shared NVIDIA NIM HTTP client pool
+        await close_http_client()
 
 app = FastAPI(lifespan=lifespan)
 

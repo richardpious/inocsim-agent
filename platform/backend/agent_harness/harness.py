@@ -15,6 +15,7 @@ from models.booksim_git import checkpoint_commit, init_user_booksim, notify_git_
 from paths import get_project_root
 
 from agent_harness.nvidia_client import (
+    ProviderError,
     format_assistant_tool_message,
     resolve_model_id,
     stream_chat_completion,
@@ -494,6 +495,7 @@ class AgentHarness:
                         tool_calls: list[dict] = []
                         finish_reason = None
                         usage = None
+                        truncated_tool_calls = False
                         thinking_item_id = f"step-{step}-{uuid.uuid4().hex[:6]}"
                         llm_t0 = time.monotonic()
 
@@ -532,6 +534,7 @@ class AgentHarness:
                             elif etype == "finish":
                                 finish_reason = evt.get("finish_reason")
                                 usage = evt.get("usage")
+                                truncated_tool_calls = bool(evt.get("truncated_tool_calls"))
 
                         llm_ms = round((time.monotonic() - llm_t0) * 1000, 2)
                         await asyncio.to_thread(
@@ -566,7 +569,7 @@ class AgentHarness:
                                     "type": "function",
                                     "function": {
                                         "name": fn.get("name", ""),
-                                        "arguments": fn.get("arguments", "{}"),
+                                        "arguments": fn.get("arguments") or "{}",
                                     },
                                 })
 
@@ -733,12 +736,19 @@ class AgentHarness:
                         self._persist_thinking(chat_db, session_id, thinking_buf)
                         final_text = text_buf.strip()
                         if finish_reason == "length":
-                            note = "[Response truncated: model output token limit reached.]"
+                            if truncated_tool_calls:
+                                note = "[Response truncated: model output token limit reached while generating a tool call.]"
+                            else:
+                                note = "[Response truncated: model output token limit reached.]"
                             final_text = f"{final_text}\n\n{note}" if final_text else note
                         elif finish_reason == "content_filter" and not final_text:
                             final_text = "Response was stopped by the provider content filter."
-                        elif finish_reason in (None, "incomplete") and not final_text:
-                            raise RuntimeError("Model stream ended unexpectedly without output.")
+                        elif finish_reason in (None, "incomplete"):
+                            if not final_text:
+                                raise RuntimeError("Model stream ended unexpectedly without output.")
+                            if truncated_tool_calls:
+                                note = "[Response incomplete: stream ended before tool call completed.]"
+                                final_text = f"{final_text}\n\n{note}"
 
                         if final_text and chat_db:
                             chat_db.add_message(session_id, "agent", final_text)
