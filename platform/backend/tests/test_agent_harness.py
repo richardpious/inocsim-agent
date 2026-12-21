@@ -1469,3 +1469,395 @@ def test_validate_exec_cmd_make_jobs_and_wrap_with_rlimits(tmp_path, monkeypatch
     )
     assert unwrapped == ["/bin/booksim", "config.cfg"]
 
+
+@pytest.mark.asyncio
+async def test_run_simulation_async_subprocess_success_timeout_and_cancel(tmp_path, monkeypatch):
+    import agent_harness.tools as tools_mod
+    from models.booksim_git import get_user_booksim_lock
+
+    ctx = ToolContext(
+        username="async_sim",
+        session_id="sess-asim",
+        session_title="AsyncSim",
+        manager=None,
+        chat_db=None,
+        compound_key="async_sim:sess-asim",
+        project_root=str(tmp_path),
+    )
+    cfg_dir = tmp_path / "logs" / "async_sim" / "AsyncSim" / "configs"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "mesh.cfg").write_text("topology = mesh;\n", encoding="utf-8")
+    bin_dir = tmp_path / "logs" / "async_sim" / "booksim" / "src"
+    bin_dir.mkdir(parents=True)
+    stub = bin_dir / "booksim"
+    stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    stub.chmod(0o755)
+
+    captured_handles = []
+    killed = []
+    mode = {"behavior": "ok"}
+
+    class _FakeAsyncProc:
+        def __init__(self):
+            self.pid = 424242
+            self.returncode = 0
+            self._waited = False
+
+        async def wait(self):
+            if mode["behavior"] == "hang" and not self._waited:
+                self._waited = True
+                await asyncio.sleep(30)
+            return self.returncode
+
+    async def _fake_create_subprocess_exec(*argv, stdout=None, **kwargs):
+        captured_handles.append(stdout)
+        if mode["behavior"] == "ok":
+            stdout.write("Packet latency average = 12.5\nTotal run time 0.2\n")
+            stdout.flush()
+        return _FakeAsyncProc()
+
+    def _fake_terminate(proc):
+        killed.append(proc.pid)
+
+    monkeypatch.setattr(tools_mod.asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
+    monkeypatch.setattr(tools_mod, "_terminate_process_group", _fake_terminate)
+
+    # 1. Success path parses metrics and closes log file
+    res_ok, _, err_ok = await execute_tool(
+        "run_simulation",
+        json.dumps({"config_filepath": "configs/mesh.cfg", "run_descriptor": "ok"}),
+        ctx,
+    )
+    assert err_ok is False
+    parsed = json.loads(res_ok)
+    assert parsed["success"] is True
+    assert parsed["metrics"]["packet_latency_avg"] == 12.5
+    assert captured_handles[-1].closed is True
+
+    # 2. Timeout terminates process group and closes log file
+    mode["behavior"] = "hang"
+    orig_wait_for = asyncio.wait_for
+
+    async def _short_wait_for(coro, timeout=None):
+        if timeout == 300.0:
+            return await orig_wait_for(coro, timeout=0.05)
+        return await orig_wait_for(coro, timeout=timeout)
+
+    monkeypatch.setattr(tools_mod.asyncio, "wait_for", _short_wait_for)
+    res_to, _, err_to = await execute_tool(
+        "run_simulation",
+        json.dumps({"config_filepath": "configs/mesh.cfg", "run_descriptor": "timeout"}),
+        ctx,
+    )
+    assert err_to is True
+    assert "timed out" in res_to
+    assert killed == [424242]
+    assert captured_handles[-1].closed is True
+
+    # 3. Cancellation terminates process group, closes log file, releases lock, and re-raises
+    monkeypatch.setattr(tools_mod.asyncio, "wait_for", orig_wait_for)
+    killed.clear()
+    task = asyncio.create_task(
+        execute_tool(
+            "run_simulation",
+            json.dumps({"config_filepath": "configs/mesh.cfg", "run_descriptor": "cancel"}),
+            ctx,
+        )
+    )
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert killed == [424242]
+    assert captured_handles[-1].closed is True
+    lock = get_user_booksim_lock("async_sim")
+    assert lock.acquire(blocking=False) is True
+    lock.release()
+
+
+@pytest.mark.asyncio
+async def test_harness_offloads_db_and_turn_end_trace_off_event_loop(tmp_path, monkeypatch):
+    import threading
+
+    loop_thread_id = threading.get_ident()
+    recorded: list[tuple[str, int]] = []
+
+    class _ThreadRecordingDB:
+        def get_session_title(self, session_id):
+            recorded.append(("get_session_title", threading.get_ident()))
+            return "OffloadStudy"
+
+        def get_session_settings(self, session_id):
+            recorded.append(("get_session_settings", threading.get_ident()))
+            return {}
+
+        def get_history(self, session_id):
+            recorded.append(("get_history", threading.get_ident()))
+            return []
+
+        def add_message(self, session_id, sender, message):
+            recorded.append((f"add_message:{sender}", threading.get_ident()))
+
+        def update_tool_message(self, session_id, tc_id, data):
+            recorded.append((f"update_tool_message:{data.get('phase')}", threading.get_ident()))
+
+    db = _ThreadRecordingDB()
+    mgr = _DummyManager(db, client_id="alice:sess-off")
+    busy = set()
+    step = 0
+
+    async def tool_then_reply(messages, tools, model, thinking_level):
+        nonlocal step
+        step += 1
+        if step == 1:
+            yield {"type": "thinking_delta", "delta": "Checking."}
+            yield {
+                "type": "tool_calls",
+                "calls": [
+                    {
+                        "id": "call_off",
+                        "type": "function",
+                        "function": {"name": "list_dir", "arguments": '{"path":"."}'},
+                    }
+                ],
+            }
+            yield {"type": "finish", "finish_reason": "tool_calls"}
+        else:
+            yield {"type": "text_delta", "delta": "All done."}
+            yield {"type": "finish", "finish_reason": "stop"}
+
+    h = AgentHarness(stream_fn=tool_then_reply)
+    monkeypatch.setattr(h, "_project_root", str(tmp_path))
+    monkeypatch.setattr("agent_harness.harness.init_user_booksim", lambda u: "")
+    monkeypatch.setattr("agent_harness.harness.checkpoint_commit", lambda *a, **kw: {})
+
+    orig_append = h._append_trace
+
+    def _recording_trace(username, session_title, record, session_id=""):
+        recorded.append((f"trace:{record.get('event')}", threading.get_ident()))
+        return orig_append(username, session_title, record, session_id)
+
+    monkeypatch.setattr(h, "_append_trace", _recording_trace)
+
+    task = await h.start_run(
+        message="List workspace",
+        session_id="sess-off",
+        username="alice",
+        manager=mgr,
+        chat_db=db,
+        busy_sessions=busy,
+        persist_user_message=True,
+    )
+    await task
+
+    names = [name for name, _ in recorded]
+    for expected in (
+        "get_session_title",
+        "add_message:user",
+        "update_tool_message:start",
+        "update_tool_message:result",
+        "add_message:thinking",
+        "add_message:agent",
+        "trace:turn_end",
+    ):
+        assert expected in names
+    assert all(tid != loop_thread_id for _, tid in recorded), f"Blocking call ran on loop thread: {recorded}"
+
+    # Verify abort/cancellation also offloads interrupted tool cleanup and turn_end trace
+    recorded.clear()
+    started = asyncio.Event()
+
+    async def slow_tool_stream(messages, tools, model, thinking_level):
+        yield {
+            "type": "tool_calls",
+            "calls": [
+                {
+                    "id": "call_cancel",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path":"a.txt"}'},
+                }
+            ],
+        }
+        yield {"type": "finish", "finish_reason": "tool_calls"}
+
+    async def blocking_exec(name, args_raw, ctx):
+        started.set()
+        await asyncio.sleep(10)
+        return "{}", {}, False
+
+    monkeypatch.setattr("agent_harness.harness.execute_tool", blocking_exec)
+    h2 = AgentHarness(stream_fn=slow_tool_stream)
+    monkeypatch.setattr(h2, "_project_root", str(tmp_path))
+    monkeypatch.setattr("agent_harness.harness.init_user_booksim", lambda u: "")
+    monkeypatch.setattr(h2, "_append_trace", _recording_trace)
+
+    await h2.start_run(
+        message="Abort me",
+        session_id="sess-off-cancel",
+        username="alice",
+        manager=mgr,
+        chat_db=db,
+        busy_sessions=busy,
+    )
+    await started.wait()
+    await h2.abort("alice", "sess-off-cancel", mgr)
+
+    cancel_names = [name for name, _ in recorded]
+    assert "update_tool_message:result" in cancel_names
+    assert "trace:turn_end" in cancel_names
+    assert all(tid != loop_thread_id for _, tid in recorded), f"Cancel cleanup ran on loop thread: {recorded}"
+
+
+def test_ws_routes_offloads_ownership_and_startup_error_persistence(client, auth_headers):
+    import threading
+    from main import app
+
+    create_resp = client.post("/sessions", json={"title": "WsOffload"}, headers=auth_headers)
+    assert create_resp.status_code == 200
+    session_id = create_resp.json()["id"]
+    token = auth_headers["Authorization"].split(" ")[1]
+
+    called_threads: dict[str, list[int]] = {"belongs": [], "add_message": []}
+    orig_belongs = app.state.chat_db.session_belongs_to_user
+    orig_add_msg = app.state.chat_db.add_message
+    orig_start_run = app.state.agent_harness.start_run
+
+    def _wrapped_belongs(sid, uid):
+        called_threads["belongs"].append(threading.get_ident())
+        return orig_belongs(sid, uid)
+
+    def _wrapped_add_msg(sid, sender, msg):
+        called_threads["add_message"].append(threading.get_ident())
+        return orig_add_msg(sid, sender, msg)
+
+    loop_thread: list[int] = []
+
+    async def _failing_start_run(**kwargs):
+        loop_thread.append(threading.get_ident())
+        raise RuntimeError("boom on start")
+
+    app.state.chat_db.session_belongs_to_user = _wrapped_belongs
+    app.state.chat_db.add_message = _wrapped_add_msg
+    app.state.agent_harness.start_run = _failing_start_run
+    try:
+        with client.websocket_connect(f"/ws/{session_id}?token={token}") as ws:
+            _ = json.loads(ws.receive_text())  # run_state
+            ws.send_text("trigger error")
+            err_msg = json.loads(ws.receive_text())
+            assert err_msg == {"type": "error", "message": "boom on start"}
+    finally:
+        app.state.chat_db.session_belongs_to_user = orig_belongs
+        app.state.chat_db.add_message = orig_add_msg
+        app.state.agent_harness.start_run = orig_start_run
+
+    assert loop_thread and called_threads["belongs"] and called_threads["add_message"]
+    assert all(tid != loop_thread[0] for tid in called_threads["belongs"])
+    assert all(tid != loop_thread[0] for tid in called_threads["add_message"])
+
+
+@pytest.mark.asyncio
+async def test_max_steps_constant_and_graceful_wrapup(test_db, tmp_path, monkeypatch):
+    import agent_harness.harness as harness_mod
+
+    assert harness_mod.MAX_AGENT_STEPS == 70
+    assert harness_mod.TURN_TIMEOUT_SEC is None
+    monkeypatch.setattr(harness_mod, "MAX_AGENT_STEPS", 2)
+
+    user_id = test_db.add_user("wrap_user", "pw")
+    test_db.create_session("sess-wrap", user_id, title="WrapStudy")
+    mgr = _DummyManager(test_db, client_id="wrap_user:sess-wrap")
+    busy = set()
+    calls = []
+
+    async def sweep_then_wrapup(messages, tools, model, thinking_level):
+        calls.append({"tools_len": len(tools), "last_content": messages[-1].get("content", "")})
+        if tools:
+            idx = len(calls)
+            yield {
+                "type": "tool_calls",
+                "calls": [
+                    {
+                        "id": f"call_w{idx}",
+                        "type": "function",
+                        "function": {"name": "list_dir", "arguments": '{"path":"."}'},
+                    }
+                ],
+            }
+            yield {"type": "finish", "finish_reason": "tool_calls"}
+        else:
+            yield {"type": "text_delta", "delta": "Completed 2 steps; 1 remaining."}
+            yield {"type": "finish", "finish_reason": "stop"}
+
+    h = AgentHarness(stream_fn=sweep_then_wrapup)
+    monkeypatch.setattr(h, "_project_root", str(tmp_path))
+    monkeypatch.setattr("agent_harness.harness.init_user_booksim", lambda u: "")
+    monkeypatch.setattr("agent_harness.harness.checkpoint_commit", lambda *a, **kw: {})
+
+    task = await h.start_run(
+        message="Run sweep",
+        session_id="sess-wrap",
+        username="wrap_user",
+        manager=mgr,
+        chat_db=test_db,
+        busy_sessions=busy,
+    )
+    await task
+
+    assert len(calls) == 3
+    assert calls[0]["tools_len"] > 0
+    assert calls[1]["tools_len"] > 0
+    assert calls[2]["tools_len"] == 0
+    assert "maximum tool-call step limit" in calls[2]["last_content"]
+
+    done_msgs = [msg for _, msg in mgr.sent if msg.get("type") == "done"]
+    assert "Completed 2 steps; 1 remaining." in done_msgs[-1]["finalText"]
+    assert "ask me to continue" in done_msgs[-1]["finalText"]
+
+    history = test_db.get_history("sess-wrap")
+    agent_msgs = [m["message"] for m in history if m["sender"] == "agent"]
+    assert len(agent_msgs) == 1
+    assert "Completed 2 steps; 1 remaining." in agent_msgs[0]
+
+    trace_path = tmp_path / "logs" / "wrap_user" / "WrapStudy" / "agent_traces.jsonl"
+    records = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert any(r.get("step") == "max_steps_wrapup" for r in records)
+    assert records[-1]["status"] == "max_steps"
+
+    # Fallback message still saved cleanly if wrap-up stream raises
+    test_db.create_session("sess-wrap-fb", user_id, title="WrapFallback")
+    mgr_fb = _DummyManager(test_db, client_id="wrap_user:sess-wrap-fb")
+
+    async def failing_wrapup(messages, tools, model, thinking_level):
+        if tools:
+            yield {
+                "type": "tool_calls",
+                "calls": [
+                    {
+                        "id": f"call_fb_{len(messages)}",
+                        "type": "function",
+                        "function": {"name": "list_dir", "arguments": '{"path":"."}'},
+                    }
+                ],
+            }
+            yield {"type": "finish", "finish_reason": "tool_calls"}
+        else:
+            raise RuntimeError("wrap-up API failure")
+
+    h_fb = AgentHarness(stream_fn=failing_wrapup)
+    monkeypatch.setattr(h_fb, "_project_root", str(tmp_path))
+    monkeypatch.setattr("agent_harness.harness.init_user_booksim", lambda u: "")
+    monkeypatch.setattr("agent_harness.harness.checkpoint_commit", lambda *a, **kw: {})
+
+    task_fb = await h_fb.start_run(
+        message="Run sweep",
+        session_id="sess-wrap-fb",
+        username="wrap_user",
+        manager=mgr_fb,
+        chat_db=test_db,
+        busy_sessions=busy,
+    )
+    await task_fb
+
+    done_fb = [msg for _, msg in mgr_fb.sent if msg.get("type") == "done"]
+    assert "Reached the maximum tool-call step limit for this turn." in done_fb[-1]["finalText"]
+

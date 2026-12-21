@@ -1,3 +1,4 @@
+import asyncio
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 import json
 import logging
@@ -23,7 +24,7 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str, token: str = 
         await websocket.close(code=1008)
         return
 
-    if not chat_db.session_belongs_to_user(client_id, user_id):
+    if not await asyncio.to_thread(chat_db.session_belongs_to_user, client_id, user_id):
         await websocket.accept()
         await websocket.send_text(json.dumps({"type": "error", "message": "Forbidden: not your session"}))
         await websocket.close(code=1008)
@@ -44,7 +45,7 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str, token: str = 
     try:
         project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
         user_log_dir = os.path.join(project_root, "logs", username)
-        os.makedirs(user_log_dir, exist_ok=True)
+        await asyncio.to_thread(os.makedirs, user_log_dir, exist_ok=True)
         logger.info(f"Ensured log directory exists for {username}")
     except Exception as e:
         logger.error(f"Failed to setup log directory: {e}")
@@ -105,7 +106,7 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str, token: str = 
                 logger.error(f"Failed to start agent run: {e}")
                 websocket.app.state.busy_sessions.discard(compound_key)
                 error_msg = str(e)
-                chat_db.add_message(client_id, "agent", f"Error: {error_msg}")
+                await asyncio.to_thread(chat_db.add_message, client_id, "agent", f"Error: {error_msg}")
                 await manager.send_personal_message({"type": "error", "message": error_msg}, compound_key)
     except WebSocketDisconnect:
         logger.info(f"Client disconnected: {compound_key}")

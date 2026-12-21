@@ -917,39 +917,72 @@ async def _tool_run_simulation(args: dict, ctx: ToolContext) -> str:
         max_cpu_sec=300,
     )
 
-    def _spawn_booksim() -> tuple[subprocess.Popen, Any]:
-        safe_env = _build_safe_env(ctx)
-        with get_user_booksim_lock(ctx.username):
-            lf = open(log_path, "w", encoding="utf-8")
-            try:
-                p = subprocess.Popen(
-                    sim_argv,
-                    cwd=run_dir,
-                    env=safe_env,
-                    stdout=lf,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-            except Exception:
-                lf.close()
-                raise
-            return p, lf
+    safe_env = await asyncio.to_thread(_build_safe_env, ctx)
+    log_file = await asyncio.to_thread(open, log_path, "w", encoding="utf-8")
+    loop = asyncio.get_running_loop()
+    acquired_fut: asyncio.Future[None] = loop.create_future()
+    lock_release = threading.Event()
+    lock_acquired_flag = False
 
-    proc, log_file = await asyncio.to_thread(_spawn_booksim)
+    def _hold_booksim_lock() -> None:
+        nonlocal lock_acquired_flag
+        lock = get_user_booksim_lock(ctx.username)
+        try:
+            lock.acquire()
+        except BaseException as exc:
+            if not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(
+                        lambda e=exc: None if acquired_fut.done() else acquired_fut.set_exception(e)
+                    )
+                except RuntimeError:
+                    pass
+            return
+        lock_acquired_flag = True
+        try:
+            if not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(
+                        lambda: None if acquired_fut.done() else acquired_fut.set_result(None)
+                    )
+                except RuntimeError:
+                    pass
+            lock_release.wait()
+        finally:
+            lock.release()
 
+    lock_thread = threading.Thread(target=_hold_booksim_lock, daemon=True)
+    lock_thread.start()
+    proc = None
     try:
-        await asyncio.wait_for(asyncio.to_thread(proc.wait), timeout=300.0)
-    except asyncio.TimeoutError:
-        _terminate_process_group(proc)
-        await asyncio.to_thread(proc.wait)
-        return json.dumps({"success": False, "error": "Simulation timed out after 300s"})
-    except asyncio.CancelledError:
-        _terminate_process_group(proc)
-        await asyncio.to_thread(proc.wait)
-        raise
+        try:
+            await acquired_fut
+            proc = await asyncio.create_subprocess_exec(
+                *sim_argv,
+                cwd=run_dir,
+                env=safe_env,
+                stdout=log_file,
+                stderr=asyncio.subprocess.STDOUT,
+                start_new_session=True,
+            )
+        finally:
+            lock_release.set()
+            if lock_acquired_flag:
+                await asyncio.to_thread(lock_thread.join, 1.0)
+
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=300.0)
+        except asyncio.TimeoutError:
+            _terminate_process_group(proc)
+            await proc.wait()
+            return json.dumps({"success": False, "error": "Simulation timed out after 300s"})
+        except asyncio.CancelledError:
+            _terminate_process_group(proc)
+            await proc.wait()
+            raise
     finally:
         if not log_file.closed:
-            log_file.close()
+            await asyncio.to_thread(log_file.close)
 
     def _read_log() -> str:
         size = os.path.getsize(log_path)

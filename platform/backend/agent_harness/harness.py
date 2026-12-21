@@ -30,7 +30,7 @@ from agent_harness.tools import (
 
 logger = logging.getLogger("AgentHarness")
 
-MAX_AGENT_STEPS = 20
+MAX_AGENT_STEPS = 70
 MAX_HISTORY_CHARS = 100_000
 MAX_CONTEXT_CHARS = 140_000
 RECENT_TOOL_HISTORY_TURNS = 2
@@ -38,7 +38,13 @@ RECENT_TOOL_RESULT_CHARS = 600
 OLDER_TOOL_RESULT_CHARS = 150
 _BULKY_TOOL_ARGS = frozenset({"content", "old_text", "new_text"})
 _OLDER_SIM_METRICS = ("packet_latency_avg", "accepted_packet_rate", "total_cycles")
-TURN_TIMEOUT_SEC = 600.0
+_MAX_STEPS_WRAPUP_PROMPT = (
+    "You have reached the maximum tool-call step limit for this turn. "
+    "No more tools are available right now. Briefly summarize the progress made so far "
+    "(completed runs, files changed, key metrics or findings) and clearly state what remains "
+    "so the user can ask you to continue."
+)
+TURN_TIMEOUT_SEC: float | None = None
 MAX_CONSECUTIVE_IDENTICAL_FAILURES = 3
 _PRESERVE_EXISTING_USER_FILES = {"USER.md", "MEMORY.md"}
 _PROMPT_DOCS = (
@@ -61,7 +67,7 @@ class AgentHarness:
     def __init__(
         self,
         stream_fn: Callable[..., Any] | None = None,
-        turn_timeout_sec: float = TURN_TIMEOUT_SEC,
+        turn_timeout_sec: float | None = TURN_TIMEOUT_SEC,
     ):
         self._stream_fn = stream_fn or stream_chat_completion
         self._turn_timeout_sec = turn_timeout_sec
@@ -489,6 +495,25 @@ class AgentHarness:
         }
 
     @staticmethod
+    async def _db_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Run a synchronous chat_db operation on a worker thread."""
+        return await asyncio.to_thread(fn, *args, **kwargs)
+
+    @staticmethod
+    async def _bounded_cleanup(
+        fn: Callable[..., Any],
+        *args: Any,
+        timeout: float = 5.0,
+        label: str = "cleanup",
+        **kwargs: Any,
+    ) -> None:
+        """Run a non-fatal teardown write off the event loop with a short timeout."""
+        try:
+            await asyncio.wait_for(asyncio.to_thread(fn, *args, **kwargs), timeout=timeout)
+        except Exception as exc:
+            logger.warning(f"Failed bounded {label}: {exc}")
+
+    @staticmethod
     def _persist_thinking(chat_db, session_id: str, text: str) -> None:
         cleaned = (text or "").strip()
         if cleaned and chat_db:
@@ -496,6 +521,11 @@ class AgentHarness:
                 chat_db.add_message(session_id, "thinking", cleaned)
             except Exception as exc:
                 logger.warning(f"Failed to persist thinking for {session_id}: {exc}")
+
+    async def _persist_thinking_async(self, chat_db, session_id: str, text: str) -> None:
+        cleaned = (text or "").strip()
+        if cleaned and chat_db:
+            await self._db_call(self._persist_thinking, chat_db, session_id, cleaned)
 
     def _append_trace(
         self,
@@ -516,6 +546,15 @@ class AgentHarness:
                 f.write(json.dumps(payload, ensure_ascii=False) + "\n")
         except Exception as exc:
             logger.debug(f"Failed to write agent trace record: {exc}")
+
+    async def _append_trace_async(
+        self,
+        username: str,
+        session_title: str,
+        record: dict[str, Any],
+        session_id: str = "",
+    ) -> None:
+        await asyncio.to_thread(self._append_trace, username, session_title, record, session_id)
 
     def is_running(self, compound_key: str) -> bool:
         task = self._active_tasks.get(compound_key)
@@ -560,7 +599,10 @@ class AgentHarness:
                 )
 
             await self.ensure_user_workspace(uname)
-            session_title = (chat_db.get_session_title(session_id) if chat_db else None) or session_id
+            session_title = (
+                (await self._db_call(chat_db.get_session_title, session_id) if chat_db else None)
+                or session_id
+            )
 
             marker_path = os.path.join(self._project_root, "logs", uname, ".current_session")
 
@@ -574,7 +616,7 @@ class AgentHarness:
             await asyncio.to_thread(_write_marker)
 
             if persist_user_message and chat_db:
-                await asyncio.to_thread(chat_db.add_message, session_id, "user", message)
+                await self._db_call(chat_db.add_message, session_id, "user", message)
 
             busy_sessions.add(compound_key)
             task = asyncio.create_task(
@@ -609,7 +651,7 @@ class AgentHarness:
         turn_error: str | None = None
         steps_run = 0
         try:
-            settings = await asyncio.to_thread(chat_db.get_session_settings, session_id) if chat_db else {}
+            settings = await self._db_call(chat_db.get_session_settings, session_id) if chat_db else {}
             model = resolve_model_id(settings.get("model"))
             thinking_level = settings.get("thinking_level") or "medium"
 
@@ -623,8 +665,7 @@ class AgentHarness:
                 message,
                 session_context,
             )
-            await asyncio.to_thread(
-                self._append_trace,
+            await self._append_trace_async(
                 username,
                 session_title,
                 {
@@ -636,6 +677,7 @@ class AgentHarness:
                     "history_messages": len(messages),
                     "system_chars": len(system_prompt),
                 },
+                session_id,
             )
             ctx = ToolContext(
                 username=username,
@@ -649,7 +691,11 @@ class AgentHarness:
 
             final_text = ""
             loop = asyncio.get_running_loop()
-            turn_deadline = loop.time() + self._turn_timeout_sec
+            turn_deadline = (
+                loop.time() + self._turn_timeout_sec
+                if self._turn_timeout_sec is not None
+                else None
+            )
             last_fail_sig: tuple[str, str] | None = None
             fail_streak = 0
             circuit_broken = False
@@ -657,7 +703,7 @@ class AgentHarness:
             try:
                 async with asyncio.timeout(self._turn_timeout_sec):
                     for step in range(1, MAX_AGENT_STEPS + 1):
-                        if loop.time() >= turn_deadline:
+                        if turn_deadline is not None and loop.time() >= turn_deadline:
                             raise TimeoutError("Turn wall-clock timeout exceeded")
 
                         steps_run = step
@@ -715,8 +761,7 @@ class AgentHarness:
                                 truncated_tool_calls = bool(evt.get("truncated_tool_calls"))
 
                         llm_ms = round((time.monotonic() - llm_t0) * 1000, 2)
-                        await asyncio.to_thread(
-                            self._append_trace,
+                        await self._append_trace_async(
                             username,
                             session_title,
                             {
@@ -735,9 +780,9 @@ class AgentHarness:
                         )
 
                         if tool_calls:
-                            self._persist_thinking(chat_db, session_id, thinking_buf)
+                            await self._persist_thinking_async(chat_db, session_id, thinking_buf)
                             if text_buf.strip():
-                                self._persist_thinking(chat_db, session_id, text_buf)
+                                await self._persist_thinking_async(chat_db, session_id, text_buf)
 
                             normalized_calls = []
                             for tc in tool_calls:
@@ -770,7 +815,8 @@ class AgentHarness:
                                     preview_args = {}
 
                                 if chat_db:
-                                    chat_db.update_tool_message(
+                                    await self._db_call(
+                                        chat_db.update_tool_message,
                                         session_id,
                                         tc_id,
                                         {
@@ -800,23 +846,22 @@ class AgentHarness:
                                     tool_ms = round((time.monotonic() - tool_t0) * 1000, 2)
                                     if not tool_completed:
                                         if chat_db:
-                                            try:
-                                                chat_db.update_tool_message(
-                                                    session_id,
-                                                    tc_id,
-                                                    {
-                                                        "toolCallId": tc_id,
-                                                        "name": fn_name,
-                                                        "title": fn_name,
-                                                        "meta": preview_args,
-                                                        "phase": "result",
-                                                        "status": "failed",
-                                                        "isError": True,
-                                                        "result": interrupted_msg,
-                                                    },
-                                                )
-                                            except Exception as db_exc:
-                                                logger.warning(f"Failed to finalize interrupted tool {tc_id}: {db_exc}")
+                                            await self._bounded_cleanup(
+                                                chat_db.update_tool_message,
+                                                session_id,
+                                                tc_id,
+                                                {
+                                                    "toolCallId": tc_id,
+                                                    "name": fn_name,
+                                                    "title": fn_name,
+                                                    "meta": preview_args,
+                                                    "phase": "result",
+                                                    "status": "failed",
+                                                    "isError": True,
+                                                    "result": interrupted_msg,
+                                                },
+                                                label=f"finalize interrupted tool {tc_id}",
+                                            )
                                         if manager and compound_key not in self._silent_aborts:
                                             try:
                                                 await manager.send_personal_message(
@@ -834,7 +879,8 @@ class AgentHarness:
                                                 pass
 
                                 if chat_db:
-                                    chat_db.update_tool_message(
+                                    await self._db_call(
+                                        chat_db.update_tool_message,
                                         session_id,
                                         tc_id,
                                         {
@@ -867,8 +913,7 @@ class AgentHarness:
                                     "content": result_str[:MAX_OUTPUT_CHARS],
                                 })
 
-                                await asyncio.to_thread(
-                                    self._append_trace,
+                                await self._append_trace_async(
                                     username,
                                     session_title,
                                     {
@@ -901,7 +946,7 @@ class AgentHarness:
                                             "Please review the error details above or clarify how to proceed."
                                         )
                                         if chat_db:
-                                            chat_db.add_message(session_id, "agent", final_text)
+                                            await self._db_call(chat_db.add_message, session_id, "agent", final_text)
                                         circuit_broken = True
                                         break
                                 else:
@@ -913,7 +958,7 @@ class AgentHarness:
                             continue
 
                         # Final response (no tool calls)
-                        self._persist_thinking(chat_db, session_id, thinking_buf)
+                        await self._persist_thinking_async(chat_db, session_id, thinking_buf)
                         final_text = text_buf.strip()
                         if finish_reason == "length":
                             if truncated_tool_calls:
@@ -931,16 +976,89 @@ class AgentHarness:
                                 final_text = f"{final_text}\n\n{note}"
 
                         if final_text and chat_db:
-                            chat_db.add_message(session_id, "agent", final_text)
+                            await self._db_call(chat_db.add_message, session_id, "agent", final_text)
                         break
                     else:
                         turn_status = "max_steps"
-                        final_text = (
+                        fallback_text = (
                             "Reached the maximum tool-call step limit for this turn. "
                             "Please review the progress above or ask me to continue."
                         )
+                        final_text = fallback_text
+                        if turn_deadline is None or loop.time() < turn_deadline:
+                            wrapup_messages = self._compact_messages_for_step([
+                                *messages,
+                                {"role": "user", "content": _MAX_STEPS_WRAPUP_PROMPT},
+                            ])
+                            wrapup_thinking = ""
+                            wrapup_text = ""
+                            wrapup_finish = None
+                            wrapup_usage = None
+                            wrapup_item_id = f"step-wrapup-{uuid.uuid4().hex[:6]}"
+                            wrapup_t0 = time.monotonic()
+                            try:
+                                async for evt in self._stream_fn(
+                                    messages=wrapup_messages,
+                                    tools=[],
+                                    model=model,
+                                    thinking_level=thinking_level,
+                                ):
+                                    etype = evt.get("type")
+                                    if etype == "thinking_delta":
+                                        delta = evt.get("delta", "")
+                                        if delta:
+                                            wrapup_thinking += delta
+                                            if manager:
+                                                await manager.send_personal_message(
+                                                    {
+                                                        "type": "thinking",
+                                                        "text": wrapup_thinking,
+                                                        "delta": delta,
+                                                        "itemId": wrapup_item_id,
+                                                    },
+                                                    compound_key,
+                                                )
+                                    elif etype == "text_delta":
+                                        delta = evt.get("delta", "")
+                                        if delta:
+                                            wrapup_text += delta
+                                            if manager:
+                                                await manager.send_personal_message(
+                                                    {"type": "chunk", "message": delta, "replace": False},
+                                                    compound_key,
+                                                )
+                                    elif etype == "finish":
+                                        wrapup_finish = evt.get("finish_reason")
+                                        wrapup_usage = evt.get("usage")
+                                await self._persist_thinking_async(chat_db, session_id, wrapup_thinking)
+                                await self._append_trace_async(
+                                    username,
+                                    session_title,
+                                    {
+                                        "event": "llm_step",
+                                        "turn_id": turn_id,
+                                        "step": "max_steps_wrapup",
+                                        "llm_duration_ms": round((time.monotonic() - wrapup_t0) * 1000, 2),
+                                        "finish_reason": wrapup_finish,
+                                        "usage": wrapup_usage,
+                                        "thinking_chars": len(wrapup_thinking),
+                                        "text_chars": len(wrapup_text),
+                                        "tool_calls": [],
+                                    },
+                                    session_id,
+                                )
+                                cleaned_wrapup = wrapup_text.strip()
+                                if cleaned_wrapup:
+                                    final_text = (
+                                        f"{cleaned_wrapup}\n\n"
+                                        "[Reached the maximum tool-call step limit — ask me to continue if more steps are needed.]"
+                                    )
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as wrapup_err:
+                                logger.warning(f"Max-steps wrap-up summary failed for {compound_key}: {wrapup_err}")
                         if chat_db:
-                            chat_db.add_message(session_id, "agent", final_text)
+                            await self._db_call(chat_db.add_message, session_id, "agent", final_text)
             except (TimeoutError, asyncio.TimeoutError):
                 turn_status = "timeout"
                 final_text = (
@@ -948,7 +1066,7 @@ class AgentHarness:
                     "Please review the progress above or narrow the request."
                 )
                 if chat_db:
-                    chat_db.add_message(session_id, "agent", final_text)
+                    await self._db_call(chat_db.add_message, session_id, "agent", final_text)
 
             # Checkpoint any BookSim C++ edits made during the turn
             try:
@@ -981,7 +1099,7 @@ class AgentHarness:
             logger.exception(f"Agent run error for {compound_key}: {err_msg}")
             if chat_db:
                 try:
-                    chat_db.add_message(session_id, "agent", f"[Error] {err_msg}")
+                    await self._db_call(chat_db.add_message, session_id, "agent", f"[Error] {err_msg}")
                 except Exception:
                     pass
             if manager:
@@ -990,7 +1108,8 @@ class AgentHarness:
                     compound_key,
                 )
         finally:
-            self._append_trace(
+            await self._bounded_cleanup(
+                self._append_trace,
                 username,
                 session_title,
                 {
@@ -1002,6 +1121,8 @@ class AgentHarness:
                     "duration_ms": round((time.monotonic() - turn_start_t) * 1000, 2),
                     **({"error": turn_error} if turn_error else {}),
                 },
+                session_id,
+                label="turn_end trace write",
             )
             self._silent_aborts.discard(compound_key)
             busy_sessions.discard(compound_key)
