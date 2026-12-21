@@ -1066,3 +1066,132 @@ async def test_monitor_simulation_cleans_active_simulations():
     )
     assert "logs/u/s/run_01" not in active
 
+
+def _tool_row(
+    tc_id: str,
+    name: str,
+    args: dict,
+    result: str,
+    *,
+    is_error: bool = False,
+    status: str | None = None,
+) -> dict:
+    return {
+        "toolCallId": tc_id,
+        "name": name,
+        "title": name,
+        "meta": args,
+        "phase": "result",
+        "status": status or ("failed" if is_error else "completed"),
+        "isError": is_error,
+        "result": result,
+    }
+
+
+def test_build_messages_recency_tiered_tool_history(test_db):
+    user_id = test_db.add_user("tier_user", "pw")
+    sid = "sess-tier"
+    test_db.create_session(sid, user_id, title="TierTest")
+
+    sim_metrics = {
+        "packet_latency_avg": 24.3,
+        "network_latency_avg": 19.1,
+        "accepted_packet_rate": 0.34,
+        "hops_avg": 5.3,
+        "total_cycles": 10000,
+    }
+    sim_ok = json.dumps({
+        "success": True,
+        "run_directory": "logs/tier_user/TierTest/run_01",
+        "config_file": "configs/mesh.cfg",
+        "metrics": sim_metrics,
+    })
+
+    # Turn 1 (older): full sim metrics should be condensed to _OLDER_SIM_METRICS
+    test_db.add_message(sid, "user", "Run old mesh")
+    test_db.update_tool_message(sid, "t1", _tool_row("t1", "run_simulation", {"config_filepath": "configs/old.cfg", "run_descriptor": "old"}, sim_ok))
+    test_db.update_tool_message(sid, "t2", _tool_row("t2", "exec_cmd", {"command": "make"}, json.dumps({"stdout": "OK " * 200})))
+    test_db.add_message(sid, "agent", "Old sim finished.")
+
+    # Turn 2 (recent - 2nd last assistant turn): full metrics + bulky args stripped
+    test_db.add_message(sid, "user", "Write and run new mesh")
+    test_db.update_tool_message(sid, "t3", _tool_row("t3", "write_file", {"path": "configs/new.cfg", "content": "SECRET_FILE_CONTENT_XYZ"}, json.dumps({"success": True, "path": "configs/new.cfg", "bytes": 412})))
+    test_db.update_tool_message(sid, "t4", _tool_row("t4", "edit_file", {"path": "booksim/src/x.cpp", "old_text": "OLD_SNIPPET", "new_text": "NEW_SNIPPET"}, json.dumps({"success": True, "path": "logs/tier_user/booksim/src/x.cpp"})))
+    test_db.update_tool_message(sid, "t5", _tool_row("t5", "read_file", {"path": "configs/new.cfg", "start_line": 1, "end_line": 20}, "RAW_BODY_SHOULD_NOT_APPEAR"))
+    test_db.update_tool_message(sid, "t6", _tool_row("t6", "run_simulation", {"config_filepath": "configs/new.cfg", "run_descriptor": "new"}, sim_ok))
+    test_db.add_message(sid, "agent", "New sim finished.")
+
+    # Turn 3 (recent - last assistant turn): failed exec_cmd + malformed JSON skipped
+    test_db.add_message(sid, "user", "Check build")
+    test_db.add_message(sid, "tool", "{not valid json")
+    test_db.update_tool_message(sid, "t7", _tool_row("t7", "exec_cmd", {"command": "make -j2"}, json.dumps({"stdout": "BUILD_TAIL " * 40})))
+    test_db.update_tool_message(sid, "t8", _tool_row("t8", "run_simulation", {"config_filepath": "configs/bad.cfg", "run_descriptor": "bad"}, json.dumps({"success": False, "error": "BookSim failed with exit code 1.", "log_snippet": "FATAL syntax error line 42"}), is_error=True))
+    test_db.add_message(sid, "agent", "Build checked.")
+
+    # Current user prompt
+    test_db.add_message(sid, "user", "Compare runs")
+
+    h = AgentHarness()
+    msgs = h._build_messages(test_db, sid, "SYS", "Compare runs")
+    asst_msgs = [m["content"] for m in msgs if m["role"] == "assistant"]
+    assert len(asst_msgs) == 3
+
+    older, recent_prev, recent_last = asst_msgs
+    # Older turn: condensed sim metrics & capped exec_cmd preview
+    assert "packet_latency_avg=24.3" in older
+    assert "accepted_packet_rate=0.34" in older
+    assert "total_cycles=10000" in older
+    assert "network_latency_avg=19.1" not in older
+    assert "hops_avg=5.3" not in older
+    older_exec_line = next(line for line in older.splitlines() if "exec_cmd" in line)
+    assert len(older_exec_line) < 220
+
+    # Recent turn 2: full metrics, bulky args and read_file body omitted
+    assert "network_latency_avg=19.1" in recent_prev
+    assert "hops_avg=5.3" in recent_prev
+    assert "SECRET_FILE_CONTENT_XYZ" not in recent_prev
+    assert "OLD_SNIPPET" not in recent_prev
+    assert "NEW_SNIPPET" not in recent_prev
+    assert "RAW_BODY_SHOULD_NOT_APPEAR" not in recent_prev
+    assert "412 bytes" in recent_prev
+
+    # Recent turn 3: malformed tool row skipped, error + log_snippet preserved
+    assert "BUILD_TAIL" in recent_last
+    recent_exec_line = next(line for line in recent_last.splitlines() if "exec_cmd" in line)
+    assert len(recent_exec_line) > len(older_exec_line)
+    assert "BookSim failed with exit code 1." in recent_last
+    assert "FATAL syntax error line 42" in recent_last
+
+
+def test_build_messages_flushes_orphan_tools_and_respects_budget(test_db, monkeypatch):
+    import agent_harness.harness as harness_mod
+
+    user_id = test_db.add_user("orphan_user", "pw")
+    sid = "sess-orphan"
+    test_db.create_session(sid, user_id, title="OrphanTest")
+
+    test_db.add_message(sid, "user", "Attempt edit")
+    test_db.update_tool_message(sid, "o1", _tool_row("o1", "edit_file", {"path": "booksim/src/a.cpp", "old_text": "x", "new_text": "y"}, json.dumps({"success": True, "path": "logs/orphan_user/booksim/src/a.cpp"})))
+    test_db.update_tool_message(sid, "o2", _tool_row("o2", "exec_cmd", {"command": "make"}, "", status="running"))
+    test_db.add_message(sid, "agent", "[Error] Stream timeout")
+    test_db.add_message(sid, "user", "Try again")
+    test_db.add_message(sid, "agent", "Retried cleanly.")
+    test_db.add_message(sid, "user", "Final question")
+
+    h = AgentHarness()
+    msgs = h._build_messages(test_db, sid, "SYS", "Final question")
+    # Roles strictly alternate user/assistant after system
+    roles = [m["role"] for m in msgs]
+    assert roles == ["system", "user", "assistant", "user", "assistant", "user"]
+    # Orphan tools attached to turn 1's flushed assistant message, NOT turn 2
+    assert "edit_file" in msgs[2]["content"]
+    assert "interrupted" in msgs[2]["content"]
+    assert "edit_file" not in msgs[4]["content"]
+
+    # Budget trimming still enforces oldest-turn dropping and user-first alternation
+    monkeypatch.setattr(harness_mod, "MAX_HISTORY_CHARS", 100)
+    trimmed = h._build_messages(test_db, sid, "SYS", "Final question")
+    assert trimmed[0] == {"role": "system", "content": "SYS"}
+    assert trimmed[1]["role"] == "user"
+    assert trimmed[-1] == {"role": "user", "content": "Final question"}
+

@@ -32,6 +32,11 @@ logger = logging.getLogger("AgentHarness")
 MAX_AGENT_STEPS = 20
 MAX_HISTORY_CHARS = 100_000
 MAX_CONTEXT_CHARS = 140_000
+RECENT_TOOL_HISTORY_TURNS = 2
+RECENT_TOOL_RESULT_CHARS = 600
+OLDER_TOOL_RESULT_CHARS = 150
+_BULKY_TOOL_ARGS = frozenset({"content", "old_text", "new_text"})
+_OLDER_SIM_METRICS = ("packet_latency_avg", "accepted_packet_rate", "total_cycles")
 TURN_TIMEOUT_SEC = 600.0
 MAX_CONSECUTIVE_IDENTICAL_FAILURES = 3
 _PRESERVE_EXISTING_USER_FILES = {"USER.md", "MEMORY.md"}
@@ -232,6 +237,126 @@ class AgentHarness:
         result.extend(compacted_tail)
         return result
 
+    @staticmethod
+    def _collapse_preview(text: str, limit: int) -> str:
+        collapsed = " ".join(text.split())
+        if len(collapsed) <= limit:
+            return collapsed
+        return collapsed[: max(0, limit - 3)].rstrip() + "..."
+
+    @classmethod
+    def _format_tool_args(cls, args: Any, max_val_chars: int) -> str:
+        if not isinstance(args, dict):
+            return ""
+        parts: list[str] = []
+        for k, v in args.items():
+            if k in _BULKY_TOOL_ARGS or v is None:
+                continue
+            if isinstance(v, str):
+                parts.append(f'{k}="{cls._collapse_preview(v, max_val_chars)}"')
+            else:
+                raw = json.dumps(v, ensure_ascii=False)
+                parts.append(f"{k}={cls._collapse_preview(raw, max_val_chars)}")
+        return ", ".join(parts)
+
+    @classmethod
+    def _format_tool_result_digest(
+        cls,
+        name: str,
+        raw_result: Any,
+        is_error: bool,
+        status: str,
+        *,
+        recent: bool,
+    ) -> str:
+        limit = RECENT_TOOL_RESULT_CHARS if recent else OLDER_TOOL_RESULT_CHARS
+        if status == "running":
+            return "interrupted"
+
+        parsed: Any = None
+        if isinstance(raw_result, (dict, list)):
+            parsed = raw_result
+        elif isinstance(raw_result, str) and raw_result.strip():
+            try:
+                parsed = json.loads(raw_result)
+            except Exception:
+                parsed = None
+
+        failed = is_error or (
+            isinstance(parsed, dict)
+            and (parsed.get("success") is False or (parsed.get("error") and not parsed.get("success")))
+        )
+        if failed:
+            if isinstance(parsed, dict) and parsed.get("error"):
+                err = str(parsed["error"])
+                if recent and parsed.get("log_snippet"):
+                    snip = cls._collapse_preview(str(parsed["log_snippet"]), max(120, limit // 2))
+                    return cls._collapse_preview(f"error: {err} | log: {snip}", limit)
+                return cls._collapse_preview(f"error: {err}", limit)
+            return cls._collapse_preview(f"error: {str(raw_result or 'failed')}", limit)
+
+        if name == "run_simulation" and isinstance(parsed, dict):
+            parts = ["ok"]
+            keys = ("run_directory", "config_file", "vcd_file") if recent else ("run_directory", "vcd_file")
+            for key in keys:
+                if parsed.get(key):
+                    parts.append(f"{key}={parsed[key]}")
+            metrics = parsed.get("metrics")
+            if isinstance(metrics, dict) and metrics:
+                if recent:
+                    m_str = ", ".join(f"{k}={v}" for k, v in metrics.items())
+                else:
+                    m_str = ", ".join(
+                        f"{k}={metrics[k]}" for k in _OLDER_SIM_METRICS if k in metrics
+                    )
+                if m_str:
+                    parts.append(m_str)
+            return cls._collapse_preview(" | ".join(parts), limit if recent else max(limit, 260))
+
+        if name in {"write_file", "edit_file"} and isinstance(parsed, dict):
+            parts = ["ok"]
+            if parsed.get("path"):
+                parts.append(f"path={parsed['path']}")
+            if name == "write_file" and parsed.get("bytes") is not None:
+                parts.append(f"{parsed['bytes']} bytes")
+            return " | ".join(parts)
+
+        if name == "file_open" and isinstance(parsed, dict):
+            fp = parsed.get("filepath")
+            return f"preview requested | filepath={fp}" if fp else "preview requested"
+
+        if name in {"read_file", "load_skill"}:
+            return "ok"
+
+        if raw_result is None or str(raw_result).strip() == "":
+            return "ok"
+        raw_str = (
+            json.dumps(parsed, ensure_ascii=False)
+            if isinstance(parsed, (dict, list))
+            else str(raw_result)
+        )
+        return cls._collapse_preview(raw_str, limit)
+
+    @classmethod
+    def _summarize_tool_row(cls, raw_message: str, *, recent: bool) -> str | None:
+        try:
+            obj = json.loads(raw_message)
+        except Exception:
+            return None
+        if not isinstance(obj, dict):
+            return None
+        name = str(obj.get("name") or obj.get("title") or "tool")
+        args = obj.get("meta") if obj.get("meta") is not None else obj.get("args")
+        max_arg_chars = 160 if recent else 80
+        args_str = cls._format_tool_args(args, max_arg_chars)
+        is_error = bool(obj.get("isError"))
+        status = str(obj.get("status") or ("failed" if is_error else "completed"))
+        result_raw = obj.get("result")
+        digest = cls._format_tool_result_digest(
+            name, result_raw, is_error, status, recent=recent
+        )
+        return f"- {name}({args_str}) -> {digest}"
+
     def _build_messages(
         self,
         chat_db,
@@ -241,30 +366,74 @@ class AgentHarness:
         session_context: str = "",
     ) -> list[dict]:
         history = chat_db.get_history(session_id) if chat_db else []
-        turns: list[dict] = []
+        raw_turns: list[dict[str, Any]] = []
+        pending_tools: list[str] = []
+
+        def _flush_pending_tools() -> None:
+            nonlocal pending_tools
+            if not pending_tools:
+                return
+            if raw_turns and raw_turns[-1]["role"] == "assistant":
+                raw_turns[-1]["tools"].extend(pending_tools)
+            else:
+                raw_turns.append({"role": "assistant", "content": "", "tools": pending_tools})
+            pending_tools = []
 
         for row in history:
             sender = row.get("sender")
             msg = row.get("message") or ""
+            if sender == "tool":
+                pending_tools.append(msg)
+                continue
             if sender == "user":
+                _flush_pending_tools()
                 role = "user"
             elif sender == "agent" and not msg.startswith("[Error] "):
                 role = "assistant"
             else:
                 continue
 
-            if turns and turns[-1]["role"] == role:
-                turns[-1]["content"] = f"{turns[-1]['content']}\n\n{msg}"
+            if raw_turns and raw_turns[-1]["role"] == role:
+                raw_turns[-1]["content"] = (
+                    f"{raw_turns[-1]['content']}\n\n{msg}" if raw_turns[-1]["content"] else msg
+                )
+                if pending_tools:
+                    raw_turns[-1]["tools"].extend(pending_tools)
+                    pending_tools = []
             else:
-                turns.append({"role": role, "content": msg})
+                raw_turns.append({"role": role, "content": msg, "tools": pending_tools})
+                pending_tools = []
+
+        _flush_pending_tools()
 
         # ws_routes/chat_routes persist the current user message before starting the run.
         # Only append if it isn't already the final user message (e.g. silent commands).
-        if not turns or turns[-1]["role"] != "user" or turns[-1]["content"] != user_message:
-            if turns and turns[-1]["role"] == "user":
-                turns[-1]["content"] = f"{turns[-1]['content']}\n\n{user_message}"
+        if not raw_turns or raw_turns[-1]["role"] != "user" or raw_turns[-1]["content"] != user_message:
+            if raw_turns and raw_turns[-1]["role"] == "user":
+                raw_turns[-1]["content"] = f"{raw_turns[-1]['content']}\n\n{user_message}"
             else:
-                turns.append({"role": "user", "content": user_message})
+                raw_turns.append({"role": "user", "content": user_message, "tools": []})
+
+        asst_indices = [i for i, t in enumerate(raw_turns) if t["role"] == "assistant"]
+        recent_indices = set(asst_indices[-RECENT_TOOL_HISTORY_TURNS:])
+
+        turns: list[dict] = []
+        for i, t in enumerate(raw_turns):
+            content = t["content"]
+            if t["role"] == "assistant" and t["tools"]:
+                is_recent = i in recent_indices
+                lines = [
+                    line
+                    for raw_tool in t["tools"]
+                    if (line := self._summarize_tool_row(raw_tool, recent=is_recent))
+                ]
+                if lines:
+                    header = "[Previous turn actions (internal context; do not name tools to the user)]"
+                    digest = "\n".join([header, *lines])
+                    content = f"{digest}\n\n{content}" if content else digest
+                elif not content:
+                    continue
+            turns.append({"role": t["role"], "content": content})
 
         # Trim oldest turns if total history exceeds character budget (always keep latest user turn)
         history_budget = min(MAX_HISTORY_CHARS, max(20_000, MAX_CONTEXT_CHARS - len(system_prompt)))
