@@ -13,7 +13,6 @@ async def test_fetch_nemotron_models_restricts_to_allowed_models(monkeypatch):
         {"id": "header-nvidia", "name": "NVIDIA", "isHeader": True},
         {"id": "nvidia/nemotron-3.5-super-vl-120b-a12b", "name": "Nemotron 3.5 Super VL 120B"},
         {"id": "nvidia/nemotron-3.5-lightning-30b-a3b", "name": "Nemotron 3.5 Lightning 30B"},
-        {"id": "nvidia/nemotron-3-ultra-550b-a55b", "name": "Nemotron 3 Ultra 550B"},
     ]
 
 
@@ -25,7 +24,7 @@ def test_available_models_and_session_settings_persistence(client, auth_headers,
         AsyncMock(
             return_value=[
                 {"id": "header-nvidia", "name": "NVIDIA", "isHeader": True},
-                {"id": "nvidia/nemotron-3-ultra-550b-a55b", "name": "Nemotron 3 Ultra 550B"},
+                {"id": "nvidia/nemotron-3.5-super-vl-120b-a12b", "name": "Nemotron 3.5 Super VL 120B"},
                 {"id": "nvidia/nemotron-3.5-lightning-30b-a3b", "name": "Nemotron 3.5 Lightning 30B"},
             ]
         ),
@@ -36,7 +35,7 @@ def test_available_models_and_session_settings_persistence(client, auth_headers,
     assert resp.json() == {
         "models": [
             {"id": "header-nvidia", "name": "NVIDIA", "isHeader": True},
-            {"id": "nvidia/nemotron-3-ultra-550b-a55b", "name": "Nemotron 3 Ultra 550B"},
+            {"id": "nvidia/nemotron-3.5-super-vl-120b-a12b", "name": "Nemotron 3.5 Super VL 120B"},
             {"id": "nvidia/nemotron-3.5-lightning-30b-a3b", "name": "Nemotron 3.5 Lightning 30B"},
         ]
     }
