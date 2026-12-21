@@ -1,7 +1,7 @@
 """Direct Python tool implementations for BookSim, files, VCD analysis, and shell commands."""
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import logging
 import os
@@ -58,6 +58,22 @@ _PROTECTED_FILENAMES = frozenset({
     "agent_traces.jsonl",
 })
 _PROTECTED_SUFFIXES = (".mk", ".sh", ".bash", ".zsh")
+_STATIC_KNOWLEDGE_FILES = frozenset({
+    "SOUL.md",
+    "IDENTITY.md",
+    "AGENTS.md",
+    "BOOKSIM_KNOWLEDGE.md",
+    "PLATFORM_KNOWLEDGE.md",
+    "PLAYBOOKS.md",
+})
+KNOWLEDGE_DOCS: dict[str, str] = {
+    "booksim": "BOOKSIM_KNOWLEDGE.md",
+    "platform": "PLATFORM_KNOWLEDGE.md",
+}
+_MAX_KNOWLEDGE_QUERY_CHARS = 12_000
+_VCD_SKILL_HINT = (
+    "Tip: call load_skill('vcd-analysis') for VCD event semantics and stall-debugging workflow."
+)
 
 _METRIC_PATTERNS: tuple[tuple[str, re.Pattern[str], type], ...] = (
     ("packet_latency_avg", re.compile(r"Packet latency average\s*=\s*([\d\.]+)"), float),
@@ -84,6 +100,9 @@ class ToolContext:
     chat_db: Any
     compound_key: str
     project_root: str = ""
+    loaded_skills: set[str] = field(default_factory=set)
+    loaded_knowledge: set[str] = field(default_factory=set)
+    vcd_hint_shown: bool = False
 
     def __post_init__(self) -> None:
         if not self.project_root:
@@ -169,6 +188,11 @@ def _is_protected_write_path(resolved_target: str, ctx: ToolContext) -> str | No
     skills_dir = os.path.join(ctx.user_dir, "skills")
     if _is_within(str(target_path), skills_dir):
         return "Write access denied: files inside skills/ are read-only."
+    if (
+        target_path.name in _STATIC_KNOWLEDGE_FILES
+        and target_path.parent == Path(ctx.user_dir).resolve()
+    ):
+        return f"Write access denied: '{target_path.name}' is a read-only knowledge file."
     booksim_bin = Path(os.path.join(ctx.user_booksim_dir, "src", "booksim")).resolve()
     if target_path == booksim_bin:
         return "Write access denied: the compiled BookSim binary cannot be overwritten directly."
@@ -1095,6 +1119,9 @@ async def _tool_vcd_inspect_cycles(args: dict, ctx: ToolContext) -> str:
         }
 
     data = await asyncio.to_thread(_run)
+    if "vcd-analysis" not in ctx.loaded_skills and not ctx.vcd_hint_shown:
+        ctx.vcd_hint_shown = True
+        data["hint"] = _VCD_SKILL_HINT
     return _json_result(
         data,
         "Narrow start/end (10-25 cycles) or pass router, flit, types, or stalls_only=true.",
@@ -1119,7 +1146,194 @@ async def _tool_vcd_trace_flit(args: dict, ctx: ToolContext) -> str:
         return {"file": os.path.relpath(abs_vcd, ctx.project_root), **trace}
 
     data = await asyncio.to_thread(_run)
+    if "vcd-analysis" not in ctx.loaded_skills and not ctx.vcd_hint_shown:
+        ctx.vcd_hint_shown = True
+        data["hint"] = _VCD_SKILL_HINT
     return _json_result(data)
+
+
+def strip_yaml_frontmatter(text: str) -> str:
+    """Remove a leading YAML frontmatter block (`--- ... ---`) if present."""
+    match = re.match(r"^---\r?\n.*?\r?\n---(?:\r?\n|$)", text, flags=re.DOTALL)
+    return text[match.end():].lstrip("\r\n") if match else text
+
+
+def slugify_heading(title: str) -> str:
+    """Convert a Markdown heading (optionally numbered like '1. Topologies') into a URL slug."""
+    cleaned = re.sub(r"^\d+\.\s*", "", (title or "").strip()).lower()
+    cleaned = re.sub(r"[^a-z0-9]+", "-", cleaned).strip("-")
+    return cleaned or "section"
+
+
+def parse_markdown_sections(text: str) -> list[dict[str, Any]]:
+    """Split Markdown text into level-2 (`## `) sections, ignoring fenced code blocks."""
+    lines = text.splitlines()
+    sections: list[dict[str, Any]] = []
+    current_title: str | None = None
+    current_lines: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+
+    def _flush() -> None:
+        if current_title is None:
+            return
+        body = "\n".join(current_lines).strip()
+        sections.append({
+            "slug": slugify_heading(current_title),
+            "title": current_title,
+            "content": body,
+            "line_count": len(body.splitlines()) if body else 0,
+        })
+
+    for line in lines:
+        stripped = line.lstrip()
+        fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
+        if fence_match:
+            marker = fence_match.group(1)
+            if fence_char is None:
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len and not stripped[len(marker):].strip():
+                fence_char = None
+                fence_len = 0
+        elif fence_char is None and re.match(r"^##\s+\S", line):
+            _flush()
+            current_title = re.sub(r"^##\s+", "", line).strip()
+            current_lines = [line]
+            continue
+
+        if current_title is not None:
+            current_lines.append(line)
+
+    _flush()
+    return sections
+
+
+def _resolve_knowledge_path(doc_id: str, ctx: ToolContext) -> str | None:
+    fname = KNOWLEDGE_DOCS.get(doc_id)
+    if not fname:
+        return None
+    agent_root = os.path.join(ctx.project_root, "agent")
+    for base in (agent_root, ctx.user_dir):
+        candidate = os.path.join(base, fname)
+        if _is_within(candidate, base) and os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+async def _tool_load_knowledge(args: dict, ctx: ToolContext) -> str:
+    doc = str(args.get("doc", "")).strip().lower()
+    if doc not in KNOWLEDGE_DOCS:
+        return json.dumps({
+            "success": False,
+            "error": f"Unknown knowledge doc '{doc}'." if doc else "Missing required parameter: doc",
+            "available_docs": sorted(KNOWLEDGE_DOCS),
+        })
+
+    doc_path = _resolve_knowledge_path(doc, ctx)
+    if not doc_path:
+        return json.dumps({
+            "success": False,
+            "error": f"Knowledge doc '{doc}' file not found.",
+            "available_docs": sorted(KNOWLEDGE_DOCS),
+        })
+
+    def _read() -> str:
+        with open(doc_path, "r", encoding="utf-8") as f:
+            return f.read()
+
+    raw_text = await asyncio.to_thread(_read)
+    sections = parse_markdown_sections(raw_text)
+    available_slugs = [s["slug"] for s in sections]
+
+    raw_section = str(args.get("section") or "").strip()
+    if raw_section:
+        sec_lower = raw_section.lower()
+        sec_slug = slugify_heading(raw_section)
+        matched = (
+            next((s for s in sections if s["slug"] == sec_slug or s["slug"] == sec_lower), None)
+            or next((s for s in sections if s["title"].lower() == sec_lower), None)
+            or next(
+                (s for s in sections if sec_lower in s["slug"] or sec_lower in s["title"].lower()),
+                None,
+            )
+        )
+        if not matched:
+            return json.dumps({
+                "success": False,
+                "error": f"Section '{raw_section}' not found in '{doc}'.",
+                "available_sections": available_slugs,
+            })
+        ctx.loaded_knowledge.add(f"{doc}:{matched['slug']}")
+        return _truncate_text(
+            matched["content"],
+            hint=f"Section '{matched['slug']}' truncated to fit context limit.",
+        )
+
+    raw_query = str(args.get("query") or "").strip()
+    if raw_query:
+        terms = re.findall(r"[a-z0-9_]+", raw_query.lower())
+        q_lower = raw_query.lower()
+        scored: list[tuple[int, int, dict[str, Any]]] = []
+        for idx, sec in enumerate(sections):
+            title_l = f"{sec['slug']} {sec['title'].lower()}"
+            body_l = sec["content"].lower()
+            score = 0
+            if q_lower and q_lower in title_l:
+                score += 10
+            if q_lower and q_lower in body_l:
+                score += 3
+            for term in terms:
+                if term in title_l:
+                    score += 5
+                body_hits = body_l.count(term)
+                if body_hits:
+                    score += min(body_hits, 4)
+            if score > 0:
+                scored.append((score, -idx, sec))
+
+        if not scored:
+            return json.dumps({
+                "success": False,
+                "error": f"No sections in '{doc}' matched query '{raw_query}'.",
+                "available_sections": available_slugs,
+            })
+
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        all_matched = [sec["slug"] for _, _, sec in scored]
+        top_sections = [sec for _, _, sec in scored[:3]]
+        chunks: list[str] = []
+        returned_slugs: list[str] = []
+        used_chars = 0
+        for sec in top_sections:
+            remaining = _MAX_KNOWLEDGE_QUERY_CHARS - used_chars
+            if remaining <= 200 and chunks:
+                break
+            chunk = _truncate_text(
+                sec["content"],
+                limit=max(500, remaining),
+                hint=f"Query result truncated. Call load_knowledge(doc='{doc}', section='{sec['slug']}') for full section.",
+            )
+            chunks.append(chunk)
+            returned_slugs.append(sec["slug"])
+            ctx.loaded_knowledge.add(f"{doc}:{sec['slug']}")
+            used_chars += len(chunk) + 2
+
+        return json.dumps({
+            "doc": doc,
+            "query": raw_query,
+            "matching_sections": all_matched,
+            "returned_sections": returned_slugs,
+            "content": "\n\n".join(chunks),
+        }, indent=2)
+
+    return json.dumps({
+        "doc": doc,
+        "sections": [
+            {"slug": s["slug"], "title": s["title"], "lines": s["line_count"]}
+            for s in sections
+        ],
+    }, indent=2)
 
 
 async def _tool_load_skill(args: dict, ctx: ToolContext) -> str:
@@ -1138,7 +1352,9 @@ async def _tool_load_skill(args: dict, ctx: ToolContext) -> str:
 
     content = await asyncio.to_thread(_read_skill)
     if content is not None:
-        return _truncate_text(content, hint="Skill document truncated to fit context limit.")
+        ctx.loaded_skills.add(name)
+        cleaned = strip_yaml_frontmatter(content)
+        return _truncate_text(cleaned, hint="Skill document truncated to fit context limit.")
     return json.dumps({"error": f"Skill '{name}' not found."})
 
 
@@ -1358,7 +1574,7 @@ TOOL_SPECS: list[tuple[dict, Any]] = [
             "type": "function",
             "function": {
                 "name": "load_skill",
-                "description": "Loads detailed workflow instructions for a specialized skill (e.g. 'vcd-analysis').",
+                "description": "Loads detailed workflow instructions for an on-demand skill (see Runtime Context manifest, e.g. 'run-simulation', 'vcd-analysis').",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1369,6 +1585,25 @@ TOOL_SPECS: list[tuple[dict, Any]] = [
             },
         },
         _tool_load_skill,
+    ),
+    (
+        {
+            "type": "function",
+            "function": {
+                "name": "load_knowledge",
+                "description": "Loads a section, keyword search results, or table of contents from an on-demand reference doc (e.g. doc='booksim' or 'platform').",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "doc": {"type": "string", "description": "Reference doc ID (e.g. 'booksim', 'platform')."},
+                        "section": {"type": "string", "description": "Optional section slug or title to load."},
+                        "query": {"type": "string", "description": "Optional keyword query when section is omitted."},
+                    },
+                    "required": ["doc"],
+                },
+            },
+        },
+        _tool_load_knowledge,
     ),
 ]
 

@@ -26,7 +26,7 @@ These rules are non-negotiable:
 1. **Clarify parameters first.** Always confirm simulation parameters (topology, mesh size, etc.) with the user. Offer available options for customization.
 2. **Config Generation & Preview are mandatory.** Do not use existing config files as a crutch or show base configs asking "how about we edit this". Directly generate/create the complete required configuration file at `configs/<filename>.cfg` first. THEN show the fully prepared config preview in the editor and wait for explicit user approval before running any simulation.
 3. **Show results after completion.** Always include the simulation results in the response after the run finishes.
-4. **Use the managed simulation workflow.** Never manually `cd` into run folders or invoke `./booksim` directly via shell; follow `PLAYBOOKS.md` so run directories, logs, and UI updates are handled consistently.
+4. **Use the managed simulation workflow.** Never manually `cd` into run folders or invoke `./booksim` directly via shell; follow the `run-simulation` workflow skill (`load_skill(name="run-simulation")`) so run directories, logs, and UI updates are handled consistently.
 
 ## Boundaries — Hosted Deployment Rules
 

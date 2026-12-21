@@ -1,6 +1,6 @@
 ---
-name: "vcd-analysis"
-description: "Analyze BookSim .vcd and .vcd.gz waveform traces for congestion hotspots, pipeline stalls, VC occupancy, and flit/packet routes."
+name: vcd-analysis
+description: Load BEFORE inspecting .vcd/.vcd.gz traces, stall hotspots, VC occupancy, or flit hops.
 ---
 
 # VCD Trace Analysis Skill

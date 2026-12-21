@@ -2658,5 +2658,212 @@ def test_ws_routes_forwards_ui_context_for_chat_and_internal_command(client, aut
     assert calls[2]["ui_context"] is None
 
 
+@pytest.mark.asyncio
+async def test_progressive_knowledge_manifest_and_user_md(tmp_path, monkeypatch):
+    h = AgentHarness()
+    sys_a = h._build_system_prompt("alice", "SessionA")
+    sys_b = h._build_system_prompt("bob", "SessionB")
+
+    # Deterministic and excludes BOOKSIM_KNOWLEDGE.md and PLAYBOOKS.md inline
+    assert sys_a == sys_b
+    assert "## BOOKSIM_KNOWLEDGE.md" not in sys_a
+    assert "## PLAYBOOKS.md" not in sys_a
+    assert "### On-Demand Skills (`load_skill`)" in sys_a
+    assert "### On-Demand Reference (`load_knowledge`)" in sys_a
+
+    # Parsed skill manifest with frontmatter descriptions
+    for slug in ("vcd-analysis", "run-simulation", "compare-runs", "parameter-sweep"):
+        assert f"- `{slug}`:" in sys_a
+    assert "Load BEFORE inspecting .vcd/.vcd.gz traces" in sys_a
+
+    # BookSim reference section index
+    assert "`booksim`: sections = [" in sys_a
+    for sec_slug in (
+        "`topologies`",
+        "`routing-algorithms`",
+        "`traffic-patterns`",
+        "`router-architecture-allocation`",
+        "`common-errors-debugging`",
+        "`performance-interpretation-guide`",
+        "`working-configuration-templates`",
+    ):
+        assert sec_slug in sys_a
+
+    # USER.md and MEMORY.md go into session context without changing system prompt
+    (tmp_path / "agent").mkdir()
+    (tmp_path / "agent" / "SOUL.md").write_text("Static soul", encoding="utf-8")
+    (tmp_path / "agent" / "USER.md").write_text("Default user profile", encoding="utf-8")
+    (tmp_path / "logs" / "alice").mkdir(parents=True)
+    (tmp_path / "logs" / "alice" / "USER.md").write_text("Alice prefers terse answers.", encoding="utf-8")
+    (tmp_path / "logs" / "alice" / "MEMORY.md").write_text("Alice prefers 4x4 torus.", encoding="utf-8")
+
+    monkeypatch.setattr(h, "_project_root", str(tmp_path))
+    sp_before = h._build_system_prompt("alice", "S1")
+    ctx_note = h._build_session_context_note("alice", "S1")
+    assert "## USER.md\nAlice prefers terse answers." in ctx_note
+    assert "## MEMORY.md\nAlice prefers 4x4 torus." in ctx_note
+    assert "Alice prefers terse answers." not in sp_before
+    assert "Alice prefers 4x4 torus." not in sp_before
+    assert h._build_system_prompt("bob", "S2") == sp_before
+
+
+@pytest.mark.asyncio
+async def test_load_knowledge_and_skills_and_fence_parsing(tmp_path):
+    from agent_harness.tools import parse_markdown_sections
+    from paths import get_project_root
+
+    # Heading inside fenced code block must not create a fake section
+    sample_md = "## Real One\n```md\n## Fake Inside Fence\n```\nBody.\n## 2. Second\nText.\n"
+    parsed_secs = parse_markdown_sections(sample_md)
+    assert [s["slug"] for s in parsed_secs] == ["real-one", "second"]
+
+    ctx = ToolContext(
+        username="alice",
+        session_id="s1",
+        session_title="Study",
+        manager=None,
+        chat_db=None,
+        compound_key="alice:s1",
+        project_root=get_project_root(),
+    )
+
+    # TOC when neither section nor query is given
+    toc_raw, _, toc_err = await execute_tool("load_knowledge", json.dumps({"doc": "booksim"}), ctx)
+    assert toc_err is False
+    toc = json.loads(toc_raw)
+    assert toc["doc"] == "booksim"
+    assert len(toc["sections"]) == 7
+    assert len(toc_raw) < 2000
+
+    # Valid section returns only that section and records loaded_knowledge
+    sec_raw, _, sec_err = await execute_tool(
+        "load_knowledge", json.dumps({"doc": "booksim", "section": "topologies"}), ctx
+    )
+    assert sec_err is False
+    assert "## 1. Topologies" in sec_raw
+    assert "## 2. Routing Algorithms" not in sec_raw
+    assert "booksim:topologies" in ctx.loaded_knowledge
+
+    # Invalid section returns is_error=True with available_sections
+    bad_sec_raw, _, bad_sec_err = await execute_tool(
+        "load_knowledge", json.dumps({"doc": "booksim", "section": "nonexistent"}), ctx
+    )
+    assert bad_sec_err is True
+    bad_sec = json.loads(bad_sec_raw)
+    assert "topologies" in bad_sec["available_sections"]
+
+    # Query returns ranked relevant sections
+    q_raw, _, q_err = await execute_tool(
+        "load_knowledge", json.dumps({"doc": "booksim", "query": "dragonfly ugal"}), ctx
+    )
+    assert q_err is False
+    q_data = json.loads(q_raw)
+    assert "topologies" in q_data["returned_sections"]
+    assert "dragonfly" in q_data["content"].lower()
+
+    # Unknown doc returns is_error=True with available_docs
+    bad_doc_raw, _, bad_doc_err = await execute_tool(
+        "load_knowledge", json.dumps({"doc": "unknown_doc"}), ctx
+    )
+    assert bad_doc_err is True
+    assert json.loads(bad_doc_raw)["available_docs"] == ["booksim", "platform"]
+
+    # Every playbook skill + vcd-analysis loads cleanly with frontmatter stripped
+    for skill_name in ("vcd-analysis", "run-simulation", "compare-runs", "parameter-sweep"):
+        out, _, err = await execute_tool("load_skill", json.dumps({"name": skill_name}), ctx)
+        assert err is False, f"Failed loading skill {skill_name}: {out}"
+        assert not out.lstrip().startswith("---\n")
+        assert skill_name in ctx.loaded_skills
+
+
+def test_cross_turn_digest_warns_compacted_for_skills_and_knowledge():
+    h = AgentHarness()
+    skill_digest = h._format_tool_result_digest("load_skill", "full skill text", False, "completed")
+    know_digest = h._format_tool_result_digest("load_knowledge", "full section text", False, "completed")
+    assert "compacted" in skill_digest.lower()
+    assert "re-call" in skill_digest.lower()
+    assert "compacted" in know_digest.lower()
+    assert "re-call" in know_digest.lower()
+    assert h._format_tool_result_digest("read_file", "file body", False, "completed") == "ok"
+
+
+@pytest.mark.asyncio
+async def test_static_knowledge_and_skills_protected_from_writes(tmp_path):
+    ctx = ToolContext(
+        username="alice",
+        session_id="s1",
+        session_title="Study",
+        manager=None,
+        chat_db=None,
+        compound_key="alice:s1",
+        project_root=str(tmp_path),
+    )
+    (tmp_path / "logs" / "alice" / "Study" / "configs").mkdir(parents=True)
+    (tmp_path / "logs" / "alice" / "skills" / "vcd-analysis").mkdir(parents=True)
+    (tmp_path / "logs" / "alice" / "BOOKSIM_KNOWLEDGE.md").write_text("orig", encoding="utf-8")
+    (tmp_path / "logs" / "alice" / "AGENTS.md").write_text("orig", encoding="utf-8")
+    (tmp_path / "logs" / "alice" / "skills" / "vcd-analysis" / "SKILL.md").write_text("orig", encoding="utf-8")
+
+    for blocked in (
+        "logs/alice/BOOKSIM_KNOWLEDGE.md",
+        "logs/alice/AGENTS.md",
+        "logs/alice/skills/vcd-analysis/SKILL.md",
+    ):
+        res, _, is_err = await execute_tool(
+            "write_file", json.dumps({"path": blocked, "content": "hacked"}), ctx
+        )
+        assert is_err is True, f"Expected write block for {blocked}, got {res}"
+
+    # MEMORY.md and configs/*.cfg remain writable
+    for allowed in ("MEMORY.md", "configs/mesh4x4.cfg"):
+        res, _, is_err = await execute_tool(
+            "write_file", json.dumps({"path": allowed, "content": "ok content"}), ctx
+        )
+        assert is_err is False, f"Expected write allowed for {allowed}, got {res}"
+
+
+@pytest.mark.asyncio
+async def test_vcd_tools_emit_soft_skill_hint_once_per_turn(tmp_path, monkeypatch):
+    import routes.vcd_routes as vcd_routes
+
+    vcd_file = tmp_path / "logs" / "alice" / "Study" / "run_01" / "booksim.vcd"
+    vcd_file.parent.mkdir(parents=True)
+    vcd_file.write_text("$enddefinitions $end\n", encoding="utf-8")
+
+    class _FakeIndex:
+        def read_cycles_filtered(self, *args, **kwargs):
+            return []
+
+        def get_flit_trace(self, *args, **kwargs):
+            return {"timedRoute": [], "events": []}
+
+    monkeypatch.setattr(vcd_routes, "_get_index", lambda path: _FakeIndex())
+
+    ctx = ToolContext(
+        username="alice",
+        session_id="s1",
+        session_title="Study",
+        manager=None,
+        chat_db=None,
+        compound_key="alice:s1",
+        project_root=str(tmp_path),
+    )
+
+    # First call without vcd-analysis loaded includes hint
+    r1_raw, _, err1 = await execute_tool(
+        "vcd_inspect_cycles", json.dumps({"path": "run_01", "start": 0, "end": 5}), ctx
+    )
+    assert err1 is False
+    assert "load_skill('vcd-analysis')" in json.loads(r1_raw).get("hint", "")
+
+    # Second call in same turn does not repeat hint
+    r2_raw, _, err2 = await execute_tool(
+        "vcd_trace_flit", json.dumps({"path": "run_01", "flit": 1}), ctx
+    )
+    assert err2 is False
+    assert "hint" not in json.loads(r2_raw)
+
+
+
 
 

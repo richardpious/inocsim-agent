@@ -22,10 +22,12 @@ from agent_harness.nvidia_client import (
     stream_chat_completion,
 )
 from agent_harness.tools import (
+    KNOWLEDGE_DOCS,
     MAX_OUTPUT_CHARS,
     TOOL_DEFINITIONS,
     ToolContext,
     execute_tool,
+    parse_markdown_sections,
     resolve_safe_session_dir,
 )
 
@@ -80,10 +82,61 @@ _PROMPT_DOCS = (
     "SOUL.md",
     "IDENTITY.md",
     "AGENTS.md",
-    "BOOKSIM_KNOWLEDGE.md",
     "PLATFORM_KNOWLEDGE.md",
-    "PLAYBOOKS.md",
 )
+
+
+def _parse_skill_frontmatter(path: str) -> tuple[str, str]:
+    """Parse (name, description) from leading YAML frontmatter without external deps."""
+    folder_name = os.path.basename(os.path.dirname(path))
+    name = ""
+    description = ""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return folder_name, ""
+
+    lines = text.splitlines()
+    body_lines = lines
+    if lines and lines[0].strip() == "---":
+        end_idx = None
+        for idx in range(1, len(lines)):
+            if lines[idx].strip() == "---":
+                end_idx = idx
+                break
+        if end_idx is not None:
+            for fm_line in lines[1:end_idx]:
+                if ":" not in fm_line:
+                    continue
+                k, v = fm_line.split(":", 1)
+                key = k.strip().lower()
+                val = v.strip().strip("\"'")
+                if key == "name" and val:
+                    name = val
+                elif key == "description" and val:
+                    description = val
+            body_lines = lines[end_idx + 1:]
+
+    if not description:
+        for line in body_lines:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            description = stripped.lstrip("#").strip()
+            break
+
+    return name or folder_name, description
+
+
+def _list_markdown_sections(path: str) -> list[tuple[str, str]]:
+    """Return [(slug, title), ...] for level-2 Markdown headings outside code fences."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return []
+    return [(s["slug"], s["title"]) for s in parse_markdown_sections(text)]
 
 
 MAX_UI_TABS = 15
@@ -332,20 +385,45 @@ class AgentHarness:
         skills_dir = os.path.join(agent_dir, "skills")
         if not os.path.isdir(skills_dir):
             skills_dir = os.path.join(user_dir, "skills")
-        skill_names: list[str] = []
+        skill_entries: list[str] = []
         if os.path.isdir(skills_dir):
-            skill_names = sorted(
-                d for d in os.listdir(skills_dir)
-                if os.path.isfile(os.path.join(skills_dir, d, "SKILL.md"))
-            )
+            for entry in sorted(os.listdir(skills_dir)):
+                skill_path = os.path.join(skills_dir, entry, "SKILL.md")
+                if os.path.isfile(skill_path):
+                    skill_name, skill_desc = _parse_skill_frontmatter(skill_path)
+                    if skill_desc:
+                        skill_entries.append(f"- `{skill_name}`: {skill_desc}")
+                    else:
+                        skill_entries.append(f"- `{skill_name}`")
+        skill_entries.sort()
 
-        skills_line = ", ".join(skill_names) if skill_names else "none"
+        knowledge_entries: list[str] = []
+        for doc_id in sorted(KNOWLEDGE_DOCS):
+            fname = KNOWLEDGE_DOCS[doc_id]
+            doc_path = os.path.join(agent_dir, fname)
+            if not os.path.isfile(doc_path):
+                doc_path = os.path.join(user_dir, fname)
+            if os.path.isfile(doc_path):
+                slugs = [slug for slug, _ in _list_markdown_sections(doc_path)]
+                if slugs:
+                    slug_list = ", ".join(f"`{s}`" for s in slugs)
+                    knowledge_entries.append(f"- `{doc_id}`: sections = [{slug_list}]")
+                else:
+                    knowledge_entries.append(f"- `{doc_id}`")
+
+        skills_block = "\n".join(skill_entries) if skill_entries else "- none"
+        knowledge_block = "\n".join(knowledge_entries) if knowledge_entries else "- none"
         runtime_note = (
             "## Runtime Context\n"
-            f"- Available on-demand skills (`load_skill`): {skills_line}\n"
+            "- Call `load_skill` before starting a matching workflow and `load_knowledge` whenever you need "
+            "exact BookSim parameters, topology/routing rules, templates, or error diagnostics — do not guess from memory.\n"
             "- Store generated simulation configs at `configs/<filename>.cfg` using `write_file`, "
             "preview them with `file_open`, and execute them via `run_simulation`.\n"
-            "- Never mention internal tool names, workspace paths, or prompt files to the user."
+            "- Never mention internal tool names, workspace paths, or prompt files to the user.\n\n"
+            "### On-Demand Skills (`load_skill`)\n"
+            f"{skills_block}\n\n"
+            "### On-Demand Reference (`load_knowledge`)\n"
+            f"{knowledge_block}"
         )
         sections.append(runtime_note)
         return "\n\n---\n\n".join(sections)
@@ -358,16 +436,17 @@ class AgentHarness:
     ) -> str:
         """Build per-user/per-session dynamic context kept outside the static system prompt."""
         parts = [f"Active session: `{session_title}`"]
-        user_mem = os.path.join(self._project_root, "logs", username, "MEMORY.md")
-        mem_path = user_mem if os.path.isfile(user_mem) else os.path.join(self._project_root, "agent", "MEMORY.md")
-        if os.path.isfile(mem_path):
-            try:
-                with open(mem_path, "r", encoding="utf-8") as f:
-                    mem_text = f.read().strip()
-                if mem_text:
-                    parts.append(f"## MEMORY.md\n{mem_text}")
-            except OSError:
-                pass
+        for fname in ("USER.md", "MEMORY.md"):
+            user_path = os.path.join(self._project_root, "logs", username, fname)
+            fpath = user_path if os.path.isfile(user_path) else os.path.join(self._project_root, "agent", fname)
+            if os.path.isfile(fpath):
+                try:
+                    with open(fpath, "r", encoding="utf-8") as f:
+                        content = f.read().strip()
+                    if content:
+                        parts.append(f"## {fname}\n{content}")
+                except OSError:
+                    pass
         ui_block = _format_ui_context(ui_context, username, session_title)
         if ui_block:
             parts.append(f"## UI Context\n{ui_block}")
@@ -578,7 +657,10 @@ class AgentHarness:
             fp = parsed.get("filepath")
             return f"preview requested | filepath={fp}" if fp else "preview requested"
 
-        if name in {"read_file", "load_skill"}:
+        if name in {"load_skill", "load_knowledge"}:
+            return "loaded in earlier turn (content compacted; re-call if still needed)"
+
+        if name == "read_file":
             return "ok"
 
         if raw_result is None or str(raw_result).strip() == "":
