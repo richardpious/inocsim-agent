@@ -1463,7 +1463,7 @@ def test_validate_exec_cmd_make_jobs_and_wrap_with_rlimits(tmp_path, monkeypatch
     assert argv_ok == ["make", f"-j{valid_j}"]
 
     # _wrap_with_rlimits with prlimit present
-    monkeypatch.setattr("agent_harness.tools.shutil.which", lambda name: "/usr/bin/prlimit" if name == "prlimit" else None)
+    monkeypatch.setattr("agent_harness.tools.exec_tools.shutil.which", lambda name: "/usr/bin/prlimit" if name == "prlimit" else None)
     wrapped = _wrap_with_rlimits(
         ["/bin/booksim", "config.cfg"],
         max_as_bytes=1024,
@@ -1483,7 +1483,7 @@ def test_validate_exec_cmd_make_jobs_and_wrap_with_rlimits(tmp_path, monkeypatch
     assert not any(flag.startswith("--nproc") for flag in wrapped)
 
     # _wrap_with_rlimits fallback when prlimit is absent
-    monkeypatch.setattr("agent_harness.tools.shutil.which", lambda name: None)
+    monkeypatch.setattr("agent_harness.tools.exec_tools.shutil.which", lambda name: None)
     unwrapped = _wrap_with_rlimits(
         ["/bin/booksim", "config.cfg"],
         max_as_bytes=1024,
@@ -1542,8 +1542,9 @@ async def test_run_simulation_async_subprocess_success_timeout_and_cancel(tmp_pa
     def _fake_terminate(proc):
         killed.append(proc.pid)
 
+    import agent_harness.tools.exec_tools as exec_tools_mod
     monkeypatch.setattr(tools_mod.asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
-    monkeypatch.setattr(tools_mod, "_terminate_process_group", _fake_terminate)
+    monkeypatch.setattr(exec_tools_mod, "_terminate_process_group", _fake_terminate)
 
     # 1. Success path parses metrics and closes log file
     res_ok, _, err_ok = await execute_tool(
