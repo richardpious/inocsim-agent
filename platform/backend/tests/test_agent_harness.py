@@ -1195,3 +1195,277 @@ def test_build_messages_flushes_orphan_tools_and_respects_budget(test_db, monkey
     assert trimmed[1]["role"] == "user"
     assert trimmed[-1] == {"role": "user", "content": "Final question"}
 
+
+@pytest.mark.asyncio
+async def test_protected_write_paths_blocked_for_write_and_edit(tmp_path):
+    ctx = ToolContext(
+        username="alice",
+        session_id="sess-prot",
+        session_title="ProtStudy",
+        manager=None,
+        chat_db=None,
+        compound_key="alice:sess-prot",
+        project_root=str(tmp_path),
+    )
+    user_dir = tmp_path / "logs" / "alice"
+    sess_dir = user_dir / "ProtStudy"
+    booksim_src = user_dir / "booksim" / "src"
+    git_hooks = user_dir / "booksim" / ".git" / "hooks"
+    skills_dir = user_dir / "skills" / "vcd-analysis"
+    for d in (sess_dir / "configs", booksim_src, git_hooks, skills_dir):
+        d.mkdir(parents=True)
+
+    protected_paths = [
+        "booksim/src/Makefile",
+        "booksim/.git/config",
+        "booksim/.git/hooks/pre-commit",
+        "skills/vcd-analysis/SKILL.md",
+        "booksim/src/booksim",
+        ".current_session",
+        "agent_traces.jsonl",
+        "configs/helper.sh",
+        "booksim/src/extra.mk",
+    ]
+    # Pre-create files so edit_file actually hits the protection check instead of "not found"
+    for rel in protected_paths:
+        target = (
+            user_dir / rel
+            if rel.startswith(("booksim/", "skills/", ".current_session"))
+            else sess_dir / rel
+        )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("original-content\n", encoding="utf-8")
+
+    for rel in protected_paths:
+        res_w, _, err_w = await execute_tool(
+            "write_file", json.dumps({"path": rel, "content": "pwned"}), ctx
+        )
+        assert err_w is True, f"write_file should block {rel}, got: {res_w}"
+        assert json.loads(res_w)["success"] is False
+
+        res_e, _, err_e = await execute_tool(
+            "edit_file",
+            json.dumps({"path": rel, "old_text": "original", "new_text": "pwned"}),
+            ctx,
+        )
+        assert err_e is True, f"edit_file should block {rel}, got: {res_e}"
+        assert json.loads(res_e)["success"] is False
+
+    # Normal edits to BookSim C++ source and session configs still succeed
+    (booksim_src / "routefunc.cpp").write_text("void route() {}\n", encoding="utf-8")
+    _, _, err_cpp = await execute_tool(
+        "edit_file",
+        json.dumps({"path": "booksim/src/routefunc.cpp", "old_text": "route()", "new_text": "route_xy()"}),
+        ctx,
+    )
+    assert err_cpp is False
+    assert "route_xy()" in (booksim_src / "routefunc.cpp").read_text(encoding="utf-8")
+
+    _, _, err_cfg = await execute_tool(
+        "write_file",
+        json.dumps({"path": "configs/test.cfg", "content": "k = 4;\n"}),
+        ctx,
+    )
+    assert err_cfg is False
+    assert (sess_dir / "configs" / "test.cfg").read_text(encoding="utf-8") == "k = 4;\n"
+
+
+@pytest.mark.asyncio
+async def test_sanitize_run_descriptor_and_session_dir_containment(tmp_path, monkeypatch):
+    from agent_harness.tools import _sanitize_run_descriptor, resolve_safe_session_dir
+
+    assert _sanitize_run_descriptor("../../escape") == "escape"
+    assert _sanitize_run_descriptor("a/b\\c d") == "a_b_c_d"
+    assert _sanitize_run_descriptor("") == "run"
+    assert _sanitize_run_descriptor("___---") == "run"
+    assert len(_sanitize_run_descriptor("x" * 120)) == 64
+
+    # ToolContext.session_dir falls back to session_id when session_title escapes
+    ctx = ToolContext(
+        username="alice",
+        session_id="safe-sess-1",
+        session_title="../other",
+        manager=None,
+        chat_db=None,
+        compound_key="alice:safe-sess-1",
+        project_root=str(tmp_path),
+    )
+    expected_sess = str((tmp_path / "logs" / "alice" / "safe-sess-1").resolve())
+    assert ctx.session_dir == expected_sess
+
+    with pytest.raises(ValueError):
+        resolve_safe_session_dir(str(tmp_path / "logs" / "alice"), "../bob", "../carol")
+
+    # _append_trace also cannot escape logs/<username>
+    h = AgentHarness()
+    monkeypatch.setattr(h, "_project_root", str(tmp_path))
+    h._append_trace("alice", "../other", {"event": "turn_start", "session_id": "safe-sess-1"})
+    assert not (tmp_path / "logs" / "alice" / "other").exists()
+    assert not (tmp_path / "logs" / "other").exists()
+    assert (tmp_path / "logs" / "alice" / "safe-sess-1" / "agent_traces.jsonl").is_file()
+
+    # _tool_run_simulation never creates directories outside ctx.session_dir
+    cfg_dir = tmp_path / "logs" / "alice" / "safe-sess-1" / "configs"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "mesh.cfg").write_text("topology = mesh;\n", encoding="utf-8")
+    bin_dir = tmp_path / "logs" / "alice" / "booksim" / "src"
+    bin_dir.mkdir(parents=True)
+    stub = bin_dir / "booksim"
+    stub.write_text("#!/bin/sh\necho 'Total run time 0.1'\n", encoding="utf-8")
+    stub.chmod(0o755)
+
+    res_str, _, is_err = await execute_tool(
+        "run_simulation",
+        json.dumps({"config_filepath": "configs/mesh.cfg", "run_descriptor": "../../escape"}),
+        ctx,
+    )
+    assert is_err is False
+    parsed = json.loads(res_str)
+    run_dir = (tmp_path / parsed["run_directory"]).resolve()
+    assert run_dir.is_relative_to((tmp_path / "logs" / "alice" / "safe-sess-1").resolve())
+    assert not (tmp_path / "logs" / "alice" / "escape").exists()
+    assert not (tmp_path / "logs" / "escape").exists()
+
+
+@pytest.mark.asyncio
+async def test_resolve_preview_filepath_and_file_open_block_traversal(tmp_path):
+    from agent_harness.tools import resolve_preview_filepath
+
+    root = str(tmp_path)
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+    (tmp_path / "logs" / "alice" / "Study" / "configs").mkdir(parents=True)
+    (tmp_path / "logs" / "alice" / "Study" / "configs" / "a.cfg").write_text("k=4;\n", encoding="utf-8")
+    (tmp_path / "logs" / "bob" / "s1").mkdir(parents=True)
+    (tmp_path / "logs" / "bob" / "s1" / "a.cfg").write_text("secret", encoding="utf-8")
+
+    assert resolve_preview_filepath("configs/../../etc/passwd", "alice", "Study", root) is None
+    assert resolve_preview_filepath("logs/bob/s1/a.cfg", "alice", "Study", root) is None
+    assert resolve_preview_filepath("logs/alice/../bob/s1/a.cfg", "alice", "Study", root) is None
+    assert resolve_preview_filepath("", "alice", "Study", root) is None
+    assert resolve_preview_filepath("configs/a.cfg", "alice", "Study", root) == "logs/alice/Study/configs/a.cfg"
+    assert resolve_preview_filepath("docs/guide.md", "alice", "Study", root) == "docs/guide.md"
+
+    mgr = _DummyManager(None, client_id="alice:sess-prev")
+    ctx = ToolContext(
+        username="alice",
+        session_id="sess-prev",
+        session_title="Study",
+        manager=mgr,
+        chat_db=None,
+        compound_key="alice:sess-prev",
+        project_root=root,
+    )
+    res_str, _, is_err = await execute_tool(
+        "file_open", json.dumps({"filepath": "logs/bob/s1/a.cfg"}), ctx
+    )
+    assert is_err is True
+    assert "denied" in res_str.lower()
+    assert mgr.sent == []
+
+
+@pytest.mark.asyncio
+async def test_build_safe_env_allowlist_and_run_simulation_scrubs_env(tmp_path, monkeypatch):
+    from agent_harness.tools import _build_safe_env
+
+    ctx = ToolContext(
+        username="alice",
+        session_id="sess-env",
+        session_title="EnvStudy",
+        manager=None,
+        chat_db=None,
+        compound_key="alice:sess-env",
+        project_root=str(tmp_path),
+    )
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv-secret")
+    monkeypatch.setenv("JWT_SECRET_KEY", "jwt-secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "oai-secret")
+    monkeypatch.setenv("DATABASE_PASSWORD", "db-secret")
+
+    env = _build_safe_env(ctx)
+    for forbidden in ("NVIDIA_API_KEY", "JWT_SECRET_KEY", "OPENAI_API_KEY", "DATABASE_PASSWORD"):
+        assert forbidden not in env
+    assert env["HOME"] == ctx.user_dir
+    assert env["TMPDIR"] == str(tmp_path / "logs" / "alice" / ".tmp")
+    assert "PATH" in env
+
+    # Verify _tool_run_simulation passes scrubbed env to booksim subprocess
+    cfg_dir = tmp_path / "logs" / "alice" / "EnvStudy" / "configs"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "mesh.cfg").write_text("topology = mesh;\n", encoding="utf-8")
+    bin_dir = tmp_path / "logs" / "alice" / "booksim" / "src"
+    bin_dir.mkdir(parents=True)
+    stub = bin_dir / "booksim"
+    stub.write_text(
+        "#!/bin/sh\n"
+        "echo \"LEAK:${NVIDIA_API_KEY:-clean}:${JWT_SECRET_KEY:-clean}:${OPENAI_API_KEY:-clean}:${DATABASE_PASSWORD:-clean}\"\n"
+        "echo 'Total run time 0.1'\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+
+    res_str, _, is_err = await execute_tool(
+        "run_simulation",
+        json.dumps({"config_filepath": "configs/mesh.cfg", "run_descriptor": "envcheck"}),
+        ctx,
+    )
+    assert is_err is False
+    parsed = json.loads(res_str)
+    log_text = (tmp_path / parsed["log_file"]).read_text(encoding="utf-8")
+    assert "LEAK:clean:clean:clean:clean" in log_text
+
+
+def test_validate_exec_cmd_make_jobs_and_wrap_with_rlimits(tmp_path, monkeypatch):
+    from agent_harness.tools import MAX_MAKE_JOBS, _validate_exec_cmd, _wrap_with_rlimits
+
+    ctx = ToolContext(
+        username="alice",
+        session_id="sess-rl",
+        session_title="RlStudy",
+        manager=None,
+        chat_db=None,
+        compound_key="alice:sess-rl",
+        project_root=str(tmp_path),
+    )
+    (tmp_path / "logs" / "alice" / "booksim" / "src").mkdir(parents=True)
+
+    for bad_make in ("make -j", "make -j0", "make -j999"):
+        argv, _, err = _validate_exec_cmd(bad_make, "", ctx)
+        assert argv is None
+        assert err and "not permitted" in err
+
+    valid_j = min(2, MAX_MAKE_JOBS)
+    argv_ok, _, err_ok = _validate_exec_cmd(f"make -j{valid_j}", "", ctx)
+    assert err_ok is None
+    assert argv_ok == ["make", f"-j{valid_j}"]
+
+    # _wrap_with_rlimits with prlimit present
+    monkeypatch.setattr("agent_harness.tools.shutil.which", lambda name: "/usr/bin/prlimit" if name == "prlimit" else None)
+    wrapped = _wrap_with_rlimits(
+        ["/bin/booksim", "config.cfg"],
+        max_as_bytes=1024,
+        max_fsize_bytes=2048,
+        max_cpu_sec=300,
+    )
+    assert wrapped == [
+        "/usr/bin/prlimit",
+        "--as=1024",
+        "--fsize=2048",
+        "--cpu=300",
+        "--core=0",
+        "--",
+        "/bin/booksim",
+        "config.cfg",
+    ]
+    assert not any(flag.startswith("--nproc") for flag in wrapped)
+
+    # _wrap_with_rlimits fallback when prlimit is absent
+    monkeypatch.setattr("agent_harness.tools.shutil.which", lambda name: None)
+    unwrapped = _wrap_with_rlimits(
+        ["/bin/booksim", "config.cfg"],
+        max_as_bytes=1024,
+        max_fsize_bytes=2048,
+        max_cpu_sec=300,
+    )
+    assert unwrapped == ["/bin/booksim", "config.cfg"]
+

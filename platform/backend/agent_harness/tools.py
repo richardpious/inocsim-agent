@@ -11,6 +11,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import threading
 from typing import Any
 
 from models.booksim_git import (
@@ -47,7 +48,16 @@ _BLOCKED_GIT_FLAGS = (
     "--copy",
     "--force",
 )
-_SENSITIVE_ENV_VARS = frozenset({"NVIDIA_API_KEY", "JWT_SECRET_KEY", "OPENAI_API_KEY"})
+_ALLOWED_ENV_VARS = ("PATH", "LANG", "LC_ALL", "TERM", "CC", "CXX")
+MAX_MAKE_JOBS = max(1, min(os.cpu_count() or 2, 4))
+_PROTECTED_FILENAMES = frozenset({
+    "Makefile",
+    "makefile",
+    "GNUmakefile",
+    ".current_session",
+    "agent_traces.jsonl",
+})
+_PROTECTED_SUFFIXES = (".mk", ".sh", ".bash", ".zsh")
 
 _METRIC_PATTERNS: tuple[tuple[str, re.Pattern[str], type], ...] = (
     ("packet_latency_avg", re.compile(r"Packet latency average\s*=\s*([\d\.]+)"), float),
@@ -86,7 +96,7 @@ class ToolContext:
 
     @property
     def session_dir(self) -> str:
-        return os.path.join(self.user_dir, self.session_title or self.session_id)
+        return resolve_safe_session_dir(self.user_dir, self.session_title, self.session_id)
 
     @property
     def user_booksim_dir(self) -> str:
@@ -114,6 +124,88 @@ def _normalize_raw_path(raw_path: str) -> str:
     if cleaned.startswith("./"):
         cleaned = cleaned[2:]
     return cleaned
+
+
+def resolve_safe_session_dir(user_dir: str, session_title: str, session_id: str = "") -> str:
+    """Resolve a session directory strictly contained within `user_dir`."""
+    base = str(Path(user_dir).resolve())
+
+    def _safe_candidate(name: str) -> str | None:
+        cleaned = (name or "").strip()
+        if not cleaned or "/" in cleaned or "\\" in cleaned:
+            return None
+        if cleaned in {".", ".."} or ".." in Path(cleaned).parts:
+            return None
+        cand = os.path.join(base, cleaned)
+        if _is_within(cand, base):
+            resolved = str(Path(cand).resolve())
+            if resolved != base and _is_within(resolved, base):
+                return resolved
+        return None
+
+    for candidate in (session_title, session_id):
+        resolved = _safe_candidate(candidate)
+        if resolved:
+            return resolved
+    raise ValueError(f"Invalid session identifiers for user directory: {user_dir}")
+
+
+def _sanitize_run_descriptor(raw: str) -> str:
+    """Sanitize a simulation run descriptor to safe [A-Za-z0-9_-] characters."""
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", (raw or "").strip())
+    cleaned = cleaned.strip("_-")[:64].strip("_-")
+    return cleaned or "run"
+
+
+def _is_protected_write_path(resolved_target: str, ctx: ToolContext) -> str | None:
+    """Return a denial reason if `resolved_target` is a protected path, else None."""
+    target_path = Path(resolved_target).resolve()
+    if ".git" in target_path.parts:
+        return f"Write access denied: '{target_path.name}' is inside a .git directory."
+    if target_path.name in _PROTECTED_FILENAMES:
+        return f"Write access denied: '{target_path.name}' is a protected file."
+    if target_path.suffix.lower() in _PROTECTED_SUFFIXES:
+        return f"Write access denied: '{target_path.suffix}' files cannot be modified."
+    skills_dir = os.path.join(ctx.user_dir, "skills")
+    if _is_within(str(target_path), skills_dir):
+        return "Write access denied: files inside skills/ are read-only."
+    booksim_bin = Path(os.path.join(ctx.user_booksim_dir, "src", "booksim")).resolve()
+    if target_path == booksim_bin:
+        return "Write access denied: the compiled BookSim binary cannot be overwritten directly."
+    return None
+
+
+def _build_safe_env(ctx: ToolContext) -> dict[str, str]:
+    """Construct a strict allowlist environment for subprocesses."""
+    env = {k: os.environ[k] for k in _ALLOWED_ENV_VARS if k in os.environ}
+    env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    tmp_dir = os.path.join(ctx.user_dir, ".tmp")
+    os.makedirs(tmp_dir, exist_ok=True)
+    env["HOME"] = ctx.user_dir
+    env["TMPDIR"] = tmp_dir
+    return env
+
+
+def _wrap_with_rlimits(
+    argv: list[str],
+    *,
+    max_as_bytes: int,
+    max_fsize_bytes: int,
+    max_cpu_sec: int,
+) -> list[str]:
+    """Wrap argv with OS resource limits via prlimit when available."""
+    prlimit_bin = shutil.which("prlimit")
+    if not prlimit_bin:
+        return argv
+    return [
+        prlimit_bin,
+        f"--as={max_as_bytes}",
+        f"--fsize={max_fsize_bytes}",
+        f"--cpu={max_cpu_sec}",
+        "--core=0",
+        "--",
+        *argv,
+    ]
 
 
 def _resolve_path(raw_path: str, ctx: ToolContext, *, for_write: bool = False) -> str | None:
@@ -169,7 +261,7 @@ def _resolve_path(raw_path: str, ctx: ToolContext, *, for_write: bool = False) -
 
     valid: list[str] = []
     for c, base in candidates:
-        if _is_within(c, base):
+        if _is_within(c, base) and (not for_write or _is_within(c, ctx.user_dir)):
             valid.append(str(Path(c).resolve()))
         elif os.path.lexists(c):
             return None  # Existing symlink/file points outside allowed base; do not fall back
@@ -184,31 +276,46 @@ def _resolve_path(raw_path: str, ctx: ToolContext, *, for_write: bool = False) -
 
 def resolve_preview_filepath(
     raw_filepath: str, username: str, session_title: str, root_dir: str
-) -> str:
+) -> str | None:
     """Resolve a path to a project-root-relative path suitable for frontend file preview."""
     safe_filepath = _normalize_raw_path(raw_filepath).lstrip("/")
-    session_dir = session_title or "session"
+    if not safe_filepath or _has_parent_traversal(safe_filepath):
+        return None
 
-    if safe_filepath.startswith("docs/") or safe_filepath.startswith("logs/"):
-        return safe_filepath
+    docs_root = os.path.join(root_dir, "docs")
+    user_root = os.path.join(root_dir, "logs", username)
+    if safe_filepath.startswith("docs/"):
+        return safe_filepath if _is_within(os.path.join(root_dir, safe_filepath), docs_root) else None
+
+    user_prefix = f"logs/{username}/"
+    if safe_filepath.startswith(user_prefix):
+        return safe_filepath if _is_within(os.path.join(root_dir, safe_filepath), user_root) else None
+    if safe_filepath == "logs" or safe_filepath.startswith("logs/"):
+        return None
+
+    session_dir = os.path.basename(resolve_safe_session_dir(user_root, session_title, "session"))
     if safe_filepath.startswith(f"{session_dir}/"):
-        return f"logs/{username}/{safe_filepath}"
-    if safe_filepath.startswith("booksim/") or safe_filepath == "booksim":
+        chosen = f"logs/{username}/{safe_filepath}"
+    elif safe_filepath.startswith("booksim/") or safe_filepath == "booksim":
         user_path = f"logs/{username}/{safe_filepath}"
         session_path = f"logs/{username}/{session_dir}/{safe_filepath}"
         if os.path.isfile(os.path.join(root_dir, user_path)):
-            return user_path
+            chosen = user_path
+        elif os.path.isfile(os.path.join(root_dir, session_path)):
+            chosen = session_path
+        else:
+            chosen = user_path
+    else:
+        session_path = f"logs/{username}/{session_dir}/{safe_filepath}"
+        user_path = f"logs/{username}/{safe_filepath}"
         if os.path.isfile(os.path.join(root_dir, session_path)):
-            return session_path
-        return user_path
+            chosen = session_path
+        elif os.path.isfile(os.path.join(root_dir, user_path)):
+            chosen = user_path
+        else:
+            chosen = session_path
 
-    session_path = f"logs/{username}/{session_dir}/{safe_filepath}"
-    user_path = f"logs/{username}/{safe_filepath}"
-    if os.path.isfile(os.path.join(root_dir, session_path)):
-        return session_path
-    if os.path.isfile(os.path.join(root_dir, user_path)):
-        return user_path
-    return session_path
+    return chosen if _is_within(os.path.join(root_dir, chosen), user_root) else None
 
 
 def _truncate_text(text: str, limit: int = MAX_OUTPUT_CHARS, hint: str = "") -> str:
@@ -384,7 +491,10 @@ async def _tool_write_file(args: dict, ctx: ToolContext) -> str:
 
     target = _resolve_path(path, ctx, for_write=True)
     if not target:
-        return json.dumps({"error": f"Write access denied for path: {path}"})
+        return json.dumps({"success": False, "error": f"Write access denied for path: {path}"})
+    deny_reason = _is_protected_write_path(target, ctx)
+    if deny_reason:
+        return json.dumps({"success": False, "error": deny_reason})
 
     is_booksim = _is_within(target, ctx.user_booksim_dir)
     if is_booksim:
@@ -409,8 +519,13 @@ async def _tool_edit_file(args: dict, ctx: ToolContext) -> str:
         return json.dumps({"error": "Missing required parameters: path, old_text, new_text"})
 
     target = _resolve_path(path, ctx, for_write=True)
-    if not target or not os.path.isfile(target):
-        return json.dumps({"error": f"Editable file not found: {path}"})
+    if not target:
+        return json.dumps({"success": False, "error": f"Write access denied for path: {path}"})
+    deny_reason = _is_protected_write_path(target, ctx)
+    if deny_reason:
+        return json.dumps({"success": False, "error": deny_reason})
+    if not os.path.isfile(target):
+        return json.dumps({"success": False, "error": f"Editable file not found: {path}"})
 
     def _edit() -> tuple[bool, str]:
         with open(target, "r", encoding="utf-8") as f:
@@ -516,7 +631,21 @@ def _validate_exec_cmd(
                 return None, None, f"Makefile variable overrides ('{arg}') are not permitted."
             if arg in _SAFE_MAKE_FLAGS or arg in _SAFE_MAKE_TARGETS:
                 continue
-            if re.fullmatch(r"-j\d*", arg):
+            if arg == "-j":
+                return (
+                    None,
+                    None,
+                    f"Unbounded 'make -j' is not permitted; specify -j1 through -j{MAX_MAKE_JOBS}.",
+                )
+            j_match = re.fullmatch(r"-j(\d+)", arg)
+            if j_match:
+                jobs = int(j_match.group(1))
+                if jobs < 1 or jobs > MAX_MAKE_JOBS:
+                    return (
+                        None,
+                        None,
+                        f"make parallelism '-j{jobs}' is not permitted; allowed range is 1..{MAX_MAKE_JOBS}.",
+                    )
                 continue
             return None, None, f"make argument '{arg}' is not permitted."
         return argv, cwd, None
@@ -564,6 +693,22 @@ async def _read_capped_stream(stream: asyncio.StreamReader | None, max_bytes: in
     return b"".join(chunks)
 
 
+def _read_capped_stream_sync(stream: Any, bucket: list[bytes], max_bytes: int = 262_144) -> None:
+    if stream is None:
+        return
+    total = 0
+    try:
+        while True:
+            chunk = stream.read(16_384)
+            if not chunk:
+                break
+            if total < max_bytes:
+                bucket.append(chunk[: max_bytes - total])
+            total += len(chunk)
+    finally:
+        stream.close()
+
+
 async def _tool_exec_cmd(args: dict, ctx: ToolContext) -> str:
     command = str(args.get("command", "")).strip()
     if not command:
@@ -574,39 +719,100 @@ async def _tool_exec_cmd(args: dict, ctx: ToolContext) -> str:
     if err or not argv or not cwd:
         return json.dumps({"success": False, "error": err or "Command is not permitted."})
 
-    safe_env = {k: v for k, v in os.environ.items() if k not in _SENSITIVE_ENV_VARS}
+    safe_env = await asyncio.to_thread(_build_safe_env, ctx)
     timeout = min(180, max(5, int(args.get("timeout_sec") or 60)))
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        cwd=cwd,
-        env=safe_env,
-        start_new_session=True,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    try:
-        stdout_b, stderr_b, _ = await asyncio.wait_for(
-            asyncio.gather(
-                _read_capped_stream(proc.stdout),
-                _read_capped_stream(proc.stderr),
-                proc.wait(),
-            ),
-            timeout=timeout,
+
+    if argv[0] == "make":
+        wrapped_argv = _wrap_with_rlimits(
+            argv,
+            max_as_bytes=4 * 1024**3,
+            max_fsize_bytes=256 * 1024**2,
+            max_cpu_sec=timeout,
         )
-    except asyncio.TimeoutError:
-        _terminate_process_group(proc)
-        await proc.wait()
-        return json.dumps({"success": False, "error": f"Command timed out after {timeout}s"})
-    except asyncio.CancelledError:
-        _terminate_process_group(proc)
-        await proc.wait()
-        raise
+        cancel_evt = threading.Event()
+        proc_guard = threading.Lock()
+        proc_holder: dict[str, subprocess.Popen | None] = {"proc": None}
+
+        def _run_make_locked() -> tuple[int, bytes, bytes] | None:
+            with get_user_booksim_lock(ctx.username):
+                if cancel_evt.is_set():
+                    return None
+                p = subprocess.Popen(
+                    wrapped_argv,
+                    cwd=cwd,
+                    env=safe_env,
+                    start_new_session=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                with proc_guard:
+                    proc_holder["proc"] = p
+                    cancelled = cancel_evt.is_set()
+                if cancelled:
+                    _terminate_process_group(p)
+                out_chunks: list[bytes] = []
+                err_chunks: list[bytes] = []
+                t_out = threading.Thread(target=_read_capped_stream_sync, args=(p.stdout, out_chunks))
+                t_err = threading.Thread(target=_read_capped_stream_sync, args=(p.stderr, err_chunks))
+                t_out.start()
+                t_err.start()
+                rc = p.wait()
+                t_out.join()
+                t_err.join()
+                return rc, b"".join(out_chunks), b"".join(err_chunks)
+
+        def _abort_make() -> None:
+            cancel_evt.set()
+            with proc_guard:
+                p = proc_holder["proc"]
+            if p is not None:
+                _terminate_process_group(p)
+
+        try:
+            res = await asyncio.wait_for(asyncio.to_thread(_run_make_locked), timeout=timeout)
+        except asyncio.TimeoutError:
+            _abort_make()
+            return json.dumps({"success": False, "error": f"Command timed out after {timeout}s"})
+        except asyncio.CancelledError:
+            _abort_make()
+            raise
+
+        if res is None:
+            return json.dumps({"success": False, "error": "Command cancelled before execution."})
+        returncode, stdout_b, stderr_b = res
+    else:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=cwd,
+            env=safe_env,
+            start_new_session=True,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout_b, stderr_b, _ = await asyncio.wait_for(
+                asyncio.gather(
+                    _read_capped_stream(proc.stdout),
+                    _read_capped_stream(proc.stderr),
+                    proc.wait(),
+                ),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            _terminate_process_group(proc)
+            await proc.wait()
+            return json.dumps({"success": False, "error": f"Command timed out after {timeout}s"})
+        except asyncio.CancelledError:
+            _terminate_process_group(proc)
+            await proc.wait()
+            raise
+        returncode = proc.returncode
 
     stdout = _truncate_text(stdout_b.decode("utf-8", errors="replace"), 14_000)
     stderr = _truncate_text(stderr_b.decode("utf-8", errors="replace"), 6_000)
     return json.dumps({
-        "success": proc.returncode == 0,
-        "exit_code": proc.returncode,
+        "success": returncode == 0,
+        "exit_code": returncode,
         "stdout": stdout,
         "stderr": stderr,
     }, indent=2)
@@ -620,6 +826,11 @@ async def _tool_file_open(args: dict, ctx: ToolContext) -> str:
     host_filepath = resolve_preview_filepath(
         raw_filepath, ctx.username, ctx.session_title, ctx.project_root
     )
+    if not host_filepath:
+        return json.dumps({
+            "success": False,
+            "error": f"Preview access denied for path: {raw_filepath}",
+        })
     if ctx.manager:
         await ctx.manager.send_personal_message(
             {"type": "file-preview", "data": host_filepath},
@@ -630,7 +841,7 @@ async def _tool_file_open(args: dict, ctx: ToolContext) -> str:
 
 async def _tool_run_simulation(args: dict, ctx: ToolContext) -> str:
     raw_config = str(args.get("config_filepath", "")).strip()
-    run_descriptor = str(args.get("run_descriptor", "run")).strip() or "run"
+    run_descriptor = _sanitize_run_descriptor(str(args.get("run_descriptor", "run")))
     if not raw_config:
         return json.dumps({"success": False, "error": "Missing required parameter: config_filepath"})
 
@@ -651,6 +862,8 @@ async def _tool_run_simulation(args: dict, ctx: ToolContext) -> str:
 
         folder = existing_folder or f"run_{(max_num + 1):02d}_{run_descriptor}"
         r_dir = os.path.join(ctx.session_dir, folder)
+        if not _is_within(r_dir, ctx.session_dir):
+            raise ValueError(f"Simulation run directory escapes session directory: {folder}")
         os.makedirs(r_dir, exist_ok=True)
 
         t_cfg = os.path.join(r_dir, "config.cfg")
@@ -697,17 +910,29 @@ async def _tool_run_simulation(args: dict, ctx: ToolContext) -> str:
         return json.dumps({"success": False, "error": f"BookSim binary not found at {booksim_binary}"})
 
     log_path = os.path.join(run_dir, "simulation_output.log")
+    sim_argv = _wrap_with_rlimits(
+        [booksim_binary, "config.cfg"],
+        max_as_bytes=2 * 1024**3,
+        max_fsize_bytes=512 * 1024**2,
+        max_cpu_sec=300,
+    )
 
     def _spawn_booksim() -> tuple[subprocess.Popen, Any]:
+        safe_env = _build_safe_env(ctx)
         with get_user_booksim_lock(ctx.username):
             lf = open(log_path, "w", encoding="utf-8")
-            p = subprocess.Popen(
-                [booksim_binary, "config.cfg"],
-                cwd=run_dir,
-                stdout=lf,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
+            try:
+                p = subprocess.Popen(
+                    sim_argv,
+                    cwd=run_dir,
+                    env=safe_env,
+                    stdout=lf,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            except Exception:
+                lf.close()
+                raise
             return p, lf
 
     proc, log_file = await asyncio.to_thread(_spawn_booksim)

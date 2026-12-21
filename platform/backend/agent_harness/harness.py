@@ -25,6 +25,7 @@ from agent_harness.tools import (
     TOOL_DEFINITIONS,
     ToolContext,
     execute_tool,
+    resolve_safe_session_dir,
 )
 
 logger = logging.getLogger("AgentHarness")
@@ -496,10 +497,18 @@ class AgentHarness:
             except Exception as exc:
                 logger.warning(f"Failed to persist thinking for {session_id}: {exc}")
 
-    def _append_trace(self, username: str, session_title: str, record: dict[str, Any]) -> None:
+    def _append_trace(
+        self,
+        username: str,
+        session_title: str,
+        record: dict[str, Any],
+        session_id: str = "",
+    ) -> None:
         """Append a structured JSONL observability record for a turn/step."""
         try:
-            session_dir = os.path.join(self._project_root, "logs", username, session_title)
+            user_dir = os.path.join(self._project_root, "logs", username)
+            sid = session_id or str(record.get("session_id") or "")
+            session_dir = resolve_safe_session_dir(user_dir, session_title, sid)
             os.makedirs(session_dir, exist_ok=True)
             trace_path = os.path.join(session_dir, "agent_traces.jsonl")
             payload = {"ts": datetime.now(timezone.utc).isoformat(), **record}
@@ -722,6 +731,7 @@ class AgentHarness:
                                 "tool_calls": tool_calls,
                                 "input_messages": input_snapshot,
                             },
+                            session_id,
                         )
 
                         if tool_calls:
@@ -873,6 +883,7 @@ class AgentHarness:
                                         "result_chars": len(result_str),
                                         "result_preview": result_str[:2000],
                                     },
+                                    session_id,
                                 )
 
                                 if is_error:
