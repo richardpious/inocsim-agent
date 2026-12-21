@@ -46,6 +46,28 @@ _MAX_STEPS_WRAPUP_PROMPT = (
 )
 TURN_TIMEOUT_SEC: float | None = None
 MAX_CONSECUTIVE_IDENTICAL_FAILURES = 3
+MAX_CONTEXT_OVERFLOW_RETRIES = 2
+_CONTEXT_OVERFLOW_STATUS_CODES = frozenset({400, 413, 422, None})
+_CONTEXT_OVERFLOW_INDICATORS = (
+    "context_length_exceeded",
+    "context length",
+    "context_length",
+    "context window",
+    "maximum context",
+    "too many tokens",
+    "token limit",
+    "prompt is too long",
+    "input is too long",
+    "input length",
+    "tokens exceed",
+    "exceeds the maximum",
+    "reduce the length of the messages",
+    "reduce your prompt",
+    "max_tokens is too large",
+    "too large for this model",
+)
+_COMPACT_SUFFIX = "\n... [compacted for context budget]"
+_MIN_TOOL_CONTENT_CHARS = 300
 _PRESERVE_EXISTING_USER_FILES = {"USER.md", "MEMORY.md"}
 _PROMPT_DOCS = (
     "SOUL.md",
@@ -59,6 +81,20 @@ _PROMPT_DOCS = (
 
 class SessionBusyError(RuntimeError):
     """Raised when a run is requested for a session that already has an active run."""
+
+
+def _is_context_length_error(exc: ProviderError) -> bool:
+    """Return True if a ProviderError represents a context-window / prompt-too-long error."""
+    if not isinstance(exc, ProviderError):
+        return False
+    if exc.kind in ("auth", "rate_limit", "transport"):
+        return False
+    if exc.status_code not in _CONTEXT_OVERFLOW_STATUS_CODES:
+        return False
+    if exc.kind == "context_length":
+        return True
+    msg = f"{getattr(exc, 'message', '') or ''} {exc}".lower()
+    return any(marker in msg for marker in _CONTEXT_OVERFLOW_INDICATORS)
 
 
 class AgentHarness:
@@ -220,23 +256,47 @@ class AgentHarness:
                 blocks.append([msg])
                 i += 1
 
-        # Drop oldest completed step blocks while keeping at least the most recent block
+        # 2a. If still over budget, strip reasoning_content from older step blocks in tail
+        if total > max_chars and len(blocks) > 1:
+            for idx in range(len(blocks) - 1):
+                new_block: list[dict[str, Any]] = []
+                for m in blocks[idx]:
+                    if m.get("role") == "assistant" and m.get("reasoning_content"):
+                        rc_len = len(str(m.get("reasoning_content")))
+                        m_copy = {k: v for k, v in m.items() if k != "reasoning_content"}
+                        total -= rc_len
+                        new_block.append(m_copy)
+                    else:
+                        new_block.append(m)
+                blocks[idx] = new_block
+
+        # 2b. Drop oldest completed step blocks while keeping at least the most recent block
         while len(blocks) > 1 and total > max_chars:
             dropped_block = blocks.pop(0)
             total -= sum(cls._message_char_len(m) for m in dropped_block)
 
-        # 3. Last resort: truncate bulky tool outputs inside the remaining block if still over budget
+        # 3. Last resort: strip remaining reasoning_content and truncate bulky tool outputs
         if total > max_chars and blocks:
+            new_block = []
             for m in blocks[0]:
-                if total <= max_chars:
-                    break
-                if m.get("role") == "tool":
+                if total > max_chars and m.get("role") == "assistant" and m.get("reasoning_content"):
+                    rc_len = len(str(m.get("reasoning_content")))
+                    m = {k: v for k, v in m.items() if k != "reasoning_content"}
+                    total -= rc_len
+                if total > max_chars and m.get("role") == "tool":
                     old_content = str(m.get("content") or "")
-                    if len(old_content) > 2000:
+                    if len(old_content) > _MIN_TOOL_CONTENT_CHARS + len(_COMPACT_SUFFIX):
                         excess = total - max_chars
-                        keep = max(500, len(old_content) - excess - 64)
-                        m["content"] = old_content[:keep] + "\n... [compacted for context budget]"
-                        total -= len(old_content) - len(m["content"])
+                        keep = max(
+                            _MIN_TOOL_CONTENT_CHARS,
+                            len(old_content) - excess - len(_COMPACT_SUFFIX),
+                        )
+                        new_content = old_content[:keep] + _COMPACT_SUFFIX
+                        if len(new_content) < len(old_content):
+                            m = {**m, "content": new_content}
+                            total -= len(old_content) - len(new_content)
+                new_block.append(m)
+            blocks[0] = new_block
 
         compacted_tail = [m for block in blocks for m in block]
         result = [system_msg] if system_msg is not None else []
@@ -708,57 +768,111 @@ class AgentHarness:
 
                         steps_run = step
                         messages = self._compact_messages_for_step(messages)
-                        input_snapshot = [
-                            {k: v for k, v in m.items() if k != "content"} | {"content": str(m.get("content") or "")[:2000]}
-                            if m.get("role") == "system"
-                            else m
-                            for m in messages
-                        ]
-                        thinking_buf = ""
-                        text_buf = ""
-                        tool_calls: list[dict] = []
-                        finish_reason = None
-                        usage = None
-                        truncated_tool_calls = False
-                        thinking_item_id = f"step-{step}-{uuid.uuid4().hex[:6]}"
-                        llm_t0 = time.monotonic()
+                        overflow_retries = 0
+                        while True:
+                            input_snapshot = [
+                                {k: v for k, v in m.items() if k != "content"} | {"content": str(m.get("content") or "")[:2000]}
+                                if m.get("role") == "system"
+                                else m
+                                for m in messages
+                            ]
+                            thinking_buf = ""
+                            text_buf = ""
+                            tool_calls: list[dict] = []
+                            finish_reason = None
+                            usage = None
+                            truncated_tool_calls = False
+                            emitted_output = False
+                            thinking_item_id = f"step-{step}-{uuid.uuid4().hex[:6]}"
+                            llm_t0 = time.monotonic()
 
-                        async for evt in self._stream_fn(
-                            messages=messages,
-                            tools=TOOL_DEFINITIONS,
-                            model=model,
-                            thinking_level=thinking_level,
-                        ):
-                            etype = evt.get("type")
-                            if etype == "thinking_delta":
-                                delta = evt.get("delta", "")
-                                if delta:
-                                    thinking_buf += delta
-                                    if manager:
-                                        await manager.send_personal_message(
-                                            {
-                                                "type": "thinking",
-                                                "text": thinking_buf,
-                                                "delta": delta,
-                                                "itemId": thinking_item_id,
-                                            },
-                                            compound_key,
-                                        )
-                            elif etype == "text_delta":
-                                delta = evt.get("delta", "")
-                                if delta:
-                                    text_buf += delta
-                                    if manager:
-                                        await manager.send_personal_message(
-                                            {"type": "chunk", "message": delta, "replace": False},
-                                            compound_key,
-                                        )
-                            elif etype == "tool_calls":
-                                tool_calls = evt.get("calls") or []
-                            elif etype == "finish":
-                                finish_reason = evt.get("finish_reason")
-                                usage = evt.get("usage")
-                                truncated_tool_calls = bool(evt.get("truncated_tool_calls"))
+                            try:
+                                async for evt in self._stream_fn(
+                                    messages=messages,
+                                    tools=TOOL_DEFINITIONS,
+                                    model=model,
+                                    thinking_level=thinking_level,
+                                ):
+                                    etype = evt.get("type")
+                                    if etype == "thinking_delta":
+                                        delta = evt.get("delta", "")
+                                        if delta:
+                                            emitted_output = True
+                                            thinking_buf += delta
+                                            if manager:
+                                                await manager.send_personal_message(
+                                                    {
+                                                        "type": "thinking",
+                                                        "text": thinking_buf,
+                                                        "delta": delta,
+                                                        "itemId": thinking_item_id,
+                                                    },
+                                                    compound_key,
+                                                )
+                                    elif etype == "text_delta":
+                                        delta = evt.get("delta", "")
+                                        if delta:
+                                            emitted_output = True
+                                            text_buf += delta
+                                            if manager:
+                                                await manager.send_personal_message(
+                                                    {"type": "chunk", "message": delta, "replace": False},
+                                                    compound_key,
+                                                )
+                                    elif etype == "tool_calls":
+                                        tool_calls = evt.get("calls") or []
+                                    elif etype == "finish":
+                                        finish_reason = evt.get("finish_reason")
+                                        usage = evt.get("usage")
+                                        truncated_tool_calls = bool(evt.get("truncated_tool_calls"))
+                                break
+                            except ProviderError as prov_err:
+                                if (
+                                    not _is_context_length_error(prov_err)
+                                    or emitted_output
+                                    or overflow_retries >= MAX_CONTEXT_OVERFLOW_RETRIES
+                                ):
+                                    raise
+                                before_chars = sum(self._message_char_len(m) for m in messages)
+                                min_floor = len(system_prompt) + 4_000
+                                target_budget = (
+                                    max(min_floor, int(before_chars * 0.65))
+                                    if before_chars > min_floor
+                                    else int(before_chars * 0.65)
+                                )
+                                compacted = self._compact_messages_for_step(
+                                    messages, max_chars=target_budget
+                                )
+                                after_chars = sum(self._message_char_len(m) for m in compacted)
+                                if after_chars >= before_chars:
+                                    raise
+                                overflow_retries += 1
+                                messages = compacted
+                                logger.warning(
+                                    "Context overflow at step %s for %s (attempt %s/%s): "
+                                    "compacted %s -> %s chars; retrying",
+                                    step,
+                                    compound_key,
+                                    overflow_retries,
+                                    MAX_CONTEXT_OVERFLOW_RETRIES,
+                                    before_chars,
+                                    after_chars,
+                                )
+                                await self._append_trace_async(
+                                    username,
+                                    session_title,
+                                    {
+                                        "event": "context_overflow_retry",
+                                        "turn_id": turn_id,
+                                        "step": step,
+                                        "attempt": overflow_retries,
+                                        "before_chars": before_chars,
+                                        "after_chars": after_chars,
+                                        "error": str(prov_err),
+                                    },
+                                    session_id,
+                                )
+                                continue
 
                         llm_ms = round((time.monotonic() - llm_t0) * 1000, 2)
                         await self._append_trace_async(

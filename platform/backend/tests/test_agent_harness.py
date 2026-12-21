@@ -1861,3 +1861,349 @@ async def test_max_steps_constant_and_graceful_wrapup(test_db, tmp_path, monkeyp
     done_fb = [msg for _, msg in mgr_fb.sent if msg.get("type") == "done"]
     assert "Reached the maximum tool-call step limit for this turn." in done_fb[-1]["finalText"]
 
+
+def test_is_context_length_error_classification():
+    from agent_harness.harness import _is_context_length_error
+    from agent_harness.nvidia_client import ProviderError
+
+    # Positive matches
+    positives = [
+        ProviderError(
+            "400 NVIDIA API context length exceeded: This model's maximum context length is 131072 tokens.",
+            kind="context_length",
+            status_code=400,
+        ),
+        ProviderError("400 prompt is too long: 150000 tokens > 131072 maximum", kind="bad_request", status_code=400),
+        ProviderError("413 payload too large: too many tokens in prompt", kind="bad_request", status_code=413),
+        ProviderError("422 token limit exceeded", kind="bad_request", status_code=422),
+        ProviderError("NVIDIA stream error: context_length_exceeded", kind="stream_error", status_code=None),
+        ProviderError("input length exceeds the maximum allowed", status_code=400),
+        ProviderError("Context Window overflow", status_code=None),
+    ]
+    for err in positives:
+        assert _is_context_length_error(err) is True, f"Expected True for {err!r}"
+
+    # Negative matches
+    negatives = [
+        ProviderError("401 unauthorized: invalid api key", kind="auth", status_code=401),
+        ProviderError("403 forbidden: context length", kind="auth", status_code=403),
+        ProviderError("429 rate limit exceeded: too many tokens per minute", kind="rate_limit", status_code=429),
+        ProviderError("429 context length", kind="rate_limit", status_code=None),
+        ProviderError("500 internal server error: context length", kind="server", status_code=500),
+        ProviderError("503 service unavailable", kind="server", status_code=503),
+        ProviderError("NVIDIA API transport error: timed out", kind="transport", status_code=None),
+        ProviderError("400 NVIDIA API bad request: unknown field temperature", kind="bad_request", status_code=400),
+        ProviderError("400 invalid json body", kind="bad_request", status_code=400),
+    ]
+    for err in negatives:
+        assert _is_context_length_error(err) is False, f"Expected False for {err!r}"
+
+
+def test_compact_messages_emergency_strips_reasoning_and_shrinks_below_2000():
+    sys_msg = {"role": "system", "content": "SYS"}
+    cur_user = {"role": "user", "content": "Analyze output"}
+    step1_asst = {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "R" * 1200,
+        "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
+    }
+    step1_tool = {"role": "tool", "tool_call_id": "c1", "content": "A" * 1500}
+    step2_asst = {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "Q" * 1000,
+        "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
+    }
+    step2_tool = {"role": "tool", "tool_call_id": "c2", "content": "B" * 1200}
+
+    messages = [sys_msg, cur_user, step1_asst, step1_tool, step2_asst, step2_tool]
+    before = sum(AgentHarness._message_char_len(m) for m in messages)
+    compacted = AgentHarness._compact_messages_for_step(messages, max_chars=700)
+    after = sum(AgentHarness._message_char_len(m) for m in compacted)
+
+    assert after < before
+    assert compacted[0] == sys_msg
+    assert compacted[1] == cur_user
+    # reasoning_content stripped without mutating original dicts
+    assert "reasoning_content" in step2_asst
+    assert all(not m.get("reasoning_content") for m in compacted if m.get("role") == "assistant")
+    # Tool pair intact and shrunk below 2000 chars down toward safe 300-char floor
+    tool_msgs = [m for m in compacted if m.get("role") == "tool"]
+    assert len(tool_msgs) == 1
+    assert tool_msgs[0]["tool_call_id"] == "c2"
+    assert len(tool_msgs[0]["content"]) < 600
+    assert "[compacted for context budget]" in tool_msgs[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_harness_context_overflow_retries_and_succeeds_same_step(
+    test_db, tmp_path, monkeypatch
+):
+    from agent_harness.nvidia_client import ProviderError
+
+    user_id = test_db.add_user("ovf_user", "pw")
+    sid = "sess-ovf-ok"
+    test_db.create_session(sid, user_id, title="OverflowOK")
+    test_db.add_message(sid, "user", "Old turn " + ("x" * 6000))
+    test_db.add_message(sid, "agent", "Old answer " + ("y" * 6000))
+    test_db.add_message(sid, "user", "Latest question")
+
+    mgr = _DummyManager(test_db, client_id=f"ovf_user:{sid}")
+    busy = set()
+    attempt_sizes: list[int] = []
+
+    async def overflow_then_ok(messages, tools, model, thinking_level):
+        size = sum(AgentHarness._message_char_len(m) for m in messages)
+        attempt_sizes.append(size)
+        if len(attempt_sizes) == 1:
+            raise ProviderError(
+                "400 NVIDIA API context length exceeded: prompt is too long",
+                kind="context_length",
+                status_code=400,
+            )
+        yield {"type": "text_delta", "delta": "Recovered after compaction."}
+        yield {"type": "finish", "finish_reason": "stop"}
+
+    h = AgentHarness(stream_fn=overflow_then_ok)
+    monkeypatch.setattr(h, "_project_root", str(tmp_path))
+    monkeypatch.setattr("agent_harness.harness.init_user_booksim", lambda u: "")
+    monkeypatch.setattr("agent_harness.harness.checkpoint_commit", lambda *a, **kw: {})
+
+    task = await h.start_run(
+        message="Latest question",
+        session_id=sid,
+        username="ovf_user",
+        manager=mgr,
+        chat_db=test_db,
+        busy_sessions=busy,
+    )
+    await task
+
+    assert len(attempt_sizes) == 2
+    assert attempt_sizes[1] < attempt_sizes[0]
+    done_msgs = [msg for _, msg in mgr.sent if msg.get("type") == "done"]
+    assert done_msgs[-1]["finalText"] == "Recovered after compaction."
+
+    trace_path = tmp_path / "logs" / "ovf_user" / "OverflowOK" / "agent_traces.jsonl"
+    records = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    retries = [r for r in records if r.get("event") == "context_overflow_retry"]
+    assert len(retries) == 1
+    assert retries[0]["step"] == 1
+    assert retries[0]["attempt"] == 1
+    assert retries[0]["before_chars"] == attempt_sizes[0]
+    assert retries[0]["after_chars"] == attempt_sizes[1]
+    assert records[-1]["status"] == "completed"
+    assert records[-1]["steps"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delta_type", ["text_delta", "thinking_delta"])
+async def test_harness_context_overflow_after_partial_output_does_not_retry(
+    test_db, tmp_path, monkeypatch, delta_type
+):
+    from agent_harness.nvidia_client import ProviderError
+
+    user_id = test_db.add_user(f"ovf_part_{delta_type}", "pw")
+    sid = f"sess-ovf-part-{delta_type}"
+    test_db.create_session(sid, user_id, title=f"OverflowPart_{delta_type}")
+    test_db.add_message(sid, "user", "Old turn " + ("x" * 6000))
+    test_db.add_message(sid, "agent", "Old answer " + ("y" * 6000))
+    test_db.add_message(sid, "user", "Latest question")
+
+    mgr = _DummyManager(test_db, client_id=f"ovf_part_{delta_type}:{sid}")
+    busy = set()
+    calls = 0
+
+    async def partial_then_overflow(messages, tools, model, thinking_level):
+        nonlocal calls
+        calls += 1
+        yield {"type": delta_type, "delta": "Partial output"}
+        raise ProviderError(
+            "400 NVIDIA API context length exceeded",
+            kind="context_length",
+            status_code=400,
+        )
+
+    h = AgentHarness(stream_fn=partial_then_overflow)
+    monkeypatch.setattr(h, "_project_root", str(tmp_path))
+    monkeypatch.setattr("agent_harness.harness.init_user_booksim", lambda u: "")
+
+    task = await h.start_run(
+        message="Latest question",
+        session_id=sid,
+        username=f"ovf_part_{delta_type}",
+        manager=mgr,
+        chat_db=test_db,
+        busy_sessions=busy,
+    )
+    await task
+
+    assert calls == 1
+    err_msgs = [msg for _, msg in mgr.sent if msg.get("type") == "error"]
+    assert len(err_msgs) == 1
+    assert "context length" in err_msgs[0]["message"].lower()
+
+
+@pytest.mark.asyncio
+async def test_harness_context_overflow_stops_when_irreducible_or_exhausted(
+    test_db, tmp_path, monkeypatch
+):
+    from agent_harness.nvidia_client import ProviderError
+
+    # 1. Irreducible payload (only system + latest user message): stops after 1 call
+    user_id = test_db.add_user("ovf_stop", "pw")
+    sid_irr = "sess-ovf-irr"
+    test_db.create_session(sid_irr, user_id, title="OverflowIrr")
+    mgr_irr = _DummyManager(test_db, client_id=f"ovf_stop:{sid_irr}")
+    busy = set()
+    irr_calls = 0
+
+    async def always_overflow_irr(messages, tools, model, thinking_level):
+        nonlocal irr_calls
+        irr_calls += 1
+        raise ProviderError(
+            "400 NVIDIA API context length exceeded",
+            kind="context_length",
+            status_code=400,
+        )
+        yield  # pragma: no cover
+
+    h_irr = AgentHarness(stream_fn=always_overflow_irr)
+    monkeypatch.setattr(h_irr, "_project_root", str(tmp_path))
+    monkeypatch.setattr("agent_harness.harness.init_user_booksim", lambda u: "")
+
+    t1 = await h_irr.start_run(
+        message="Short prompt",
+        session_id=sid_irr,
+        username="ovf_stop",
+        manager=mgr_irr,
+        chat_db=test_db,
+        busy_sessions=busy,
+    )
+    await t1
+    assert irr_calls == 1
+    assert any(m.get("type") == "error" for _, m in mgr_irr.sent)
+
+    # 2. Reducible across retries, then exhausted at MAX_CONTEXT_OVERFLOW_RETRIES (2 -> 3 total calls)
+    sid_exh = "sess-ovf-exh"
+    test_db.create_session(sid_exh, user_id, title="OverflowExh")
+    for idx in range(4):
+        test_db.add_message(sid_exh, "user", f"Turn {idx} " + ("u" * 3000))
+        test_db.add_message(sid_exh, "agent", f"Reply {idx} " + ("a" * 3000))
+    test_db.add_message(sid_exh, "user", "Final prompt")
+    mgr_exh = _DummyManager(test_db, client_id=f"ovf_stop:{sid_exh}")
+    exh_calls = 0
+
+    async def always_overflow_exh(messages, tools, model, thinking_level):
+        nonlocal exh_calls
+        exh_calls += 1
+        raise ProviderError(
+            "400 NVIDIA API context length exceeded",
+            kind="context_length",
+            status_code=400,
+        )
+        yield  # pragma: no cover
+
+    h_exh = AgentHarness(stream_fn=always_overflow_exh)
+    monkeypatch.setattr(h_exh, "_project_root", str(tmp_path))
+    monkeypatch.setattr("agent_harness.harness.init_user_booksim", lambda u: "")
+
+    t2 = await h_exh.start_run(
+        message="Final prompt",
+        session_id=sid_exh,
+        username="ovf_stop",
+        manager=mgr_exh,
+        chat_db=test_db,
+        busy_sessions=busy,
+    )
+    await t2
+    assert exh_calls == 3  # 1 initial + 2 retries
+    assert any(m.get("type") == "error" for _, m in mgr_exh.sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind,status_code,msg",
+    [
+        ("rate_limit", 429, "429 NVIDIA API rate limit exceeded"),
+        ("server", 500, "500 NVIDIA API server error"),
+    ],
+)
+async def test_harness_non_overflow_provider_error_fails_without_retry(
+    test_db, tmp_path, monkeypatch, kind, status_code, msg
+):
+    from agent_harness.nvidia_client import ProviderError
+
+    user_id = test_db.add_user(f"non_ovf_{status_code}", "pw")
+    sid = f"sess-non-ovf-{status_code}"
+    test_db.create_session(sid, user_id, title=f"NonOvf_{status_code}")
+    test_db.add_message(sid, "user", "Old turn " + ("x" * 6000))
+    test_db.add_message(sid, "agent", "Old answer " + ("y" * 6000))
+    test_db.add_message(sid, "user", "Latest question")
+
+    mgr = _DummyManager(test_db, client_id=f"non_ovf_{status_code}:{sid}")
+    busy = set()
+    calls = 0
+
+    async def non_overflow_stream(messages, tools, model, thinking_level):
+        nonlocal calls
+        calls += 1
+        raise ProviderError(msg, kind=kind, status_code=status_code)
+        yield  # pragma: no cover
+
+    h = AgentHarness(stream_fn=non_overflow_stream)
+    monkeypatch.setattr(h, "_project_root", str(tmp_path))
+    monkeypatch.setattr("agent_harness.harness.init_user_booksim", lambda u: "")
+
+    task = await h.start_run(
+        message="Latest question",
+        session_id=sid,
+        username=f"non_ovf_{status_code}",
+        manager=mgr,
+        chat_db=test_db,
+        busy_sessions=busy,
+    )
+    await task
+
+    assert calls == 1
+    err_msgs = [m for _, m in mgr.sent if m.get("type") == "error"]
+    assert len(err_msgs) == 1
+    assert err_msgs[0]["message"] == msg
+
+    trace_path = tmp_path / "logs" / f"non_ovf_{status_code}" / f"NonOvf_{status_code}" / "agent_traces.jsonl"
+    records = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert not any(r.get("event") == "context_overflow_retry" for r in records)
+
+
+def test_ws_startup_error_persisted_with_bracket_prefix_and_filtered(client, auth_headers):
+    from main import app
+
+    create_resp = client.post("/sessions", json={"title": "WsErrPrefix"}, headers=auth_headers)
+    assert create_resp.status_code == 200
+    session_id = create_resp.json()["id"]
+    token = auth_headers["Authorization"].split(" ")[1]
+
+    orig_start_run = app.state.agent_harness.start_run
+
+    async def _failing_start_run(**kwargs):
+        raise RuntimeError("startup kaboom")
+
+    app.state.agent_harness.start_run = _failing_start_run
+    try:
+        with client.websocket_connect(f"/ws/{session_id}?token={token}") as ws:
+            _ = json.loads(ws.receive_text())  # run_state
+            ws.send_text("hello")
+            err_msg = json.loads(ws.receive_text())
+            assert err_msg == {"type": "error", "message": "startup kaboom"}
+    finally:
+        app.state.agent_harness.start_run = orig_start_run
+
+    history = app.state.chat_db.get_history(session_id)
+    assert history[-1]["sender"] == "agent"
+    assert history[-1]["message"] == "[Error] startup kaboom"
+
+    msgs = AgentHarness()._build_messages(app.state.chat_db, session_id, "SYS", "follow-up")
+    assert all("startup kaboom" not in str(m.get("content", "")) for m in msgs)
+
+

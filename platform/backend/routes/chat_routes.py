@@ -41,7 +41,7 @@ async def chat_endpoint(request: Request, user_id: int = Depends(verify_token)):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(busy_err))
     except Exception as e:
         error_msg = str(e)
-        chat_db.add_message(session_id, "agent", f"Error: {error_msg}")
+        chat_db.add_message(session_id, "agent", f"[Error] {error_msg}")
         return {"error": error_msg}
 
 @router.get("/history/{session_id}")

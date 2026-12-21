@@ -106,7 +106,7 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str, token: str = 
                 logger.error(f"Failed to start agent run: {e}")
                 websocket.app.state.busy_sessions.discard(compound_key)
                 error_msg = str(e)
-                await asyncio.to_thread(chat_db.add_message, client_id, "agent", f"Error: {error_msg}")
+                await asyncio.to_thread(chat_db.add_message, client_id, "agent", f"[Error] {error_msg}")
                 await manager.send_personal_message({"type": "error", "message": error_msg}, compound_key)
     except WebSocketDisconnect:
         logger.info(f"Client disconnected: {compound_key}")
