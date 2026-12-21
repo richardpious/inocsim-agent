@@ -595,25 +595,58 @@ export const WaveformViewer = ({ filePath, initialState, onStateChange, navReque
 
   useEffect(() => {
     if (!navRequest?.nonce || !meta || loadedPath !== filePath) return;
-    if (navRequest.cycle === null || navRequest.cycle === undefined) return;
     if (handledNavNonceRef.current === navRequest.nonce) return;
+
+    const hasCycle = navRequest.cycle !== null && navRequest.cycle !== undefined;
+    const removeList = Array.isArray(navRequest.remove_signals) ? navRequest.remove_signals : [];
+    const addList = Array.isArray(navRequest.add_signals) ? navRequest.add_signals : [];
+    if (!hasCycle && removeList.length === 0 && addList.length === 0) return;
+
     handledNavNonceRef.current = navRequest.nonce;
 
-    const minT = meta.timeline?.startTime ?? 0;
-    const maxT = meta.timeline?.endTime ?? 100;
-    const rawTarget = Number(navRequest.cycle);
-    if (Number.isNaN(rawTarget)) return;
-    const targetTime = Math.max(minT, Math.min(maxT, rawTarget));
-
-    setCursorTime(targetTime);
-    setViewRange((prev) => {
-      if (!prev) {
-        return clampRange(targetTime - 10, targetTime + 10);
+    if (removeList.length > 0 || addList.length > 0) {
+      const clearAll = removeList.includes('*');
+      const removeSet = new Set(removeList);
+      const addByName = new Map();
+      if (addList.length > 0) {
+        const allSigs = meta.signals || [];
+        for (const sig of allSigs) {
+          addByName.set(sig.name, sig);
+        }
       }
-      if (targetTime >= prev.start && targetTime <= prev.end) return prev;
-      const half = Math.max(1, (prev.end - prev.start) / 2);
-      return clampRange(targetTime - half, targetTime + half);
-    });
+      setAddedSignals((prev) => {
+        let next = clearAll ? [] : prev.filter((s) => !removeSet.has(s.name));
+        if (addList.length > 0) {
+          const existingIds = new Set(next.map((s) => s.id));
+          for (const sigName of addList) {
+            const sig = addByName.get(sigName);
+            if (sig && !existingIds.has(sig.id)) {
+              existingIds.add(sig.id);
+              next = [...next, sig];
+            }
+          }
+        }
+        return next;
+      });
+    }
+
+    if (hasCycle) {
+      const minT = meta.timeline?.startTime ?? 0;
+      const maxT = meta.timeline?.endTime ?? 100;
+      const rawTarget = Number(navRequest.cycle);
+      if (!Number.isNaN(rawTarget)) {
+        const targetTime = Math.max(minT, Math.min(maxT, rawTarget));
+        setCursorTime(targetTime);
+        setViewRange((prev) => {
+          if (!prev) {
+            return clampRange(targetTime - 10, targetTime + 10);
+          }
+          if (targetTime >= prev.start && targetTime <= prev.end) return prev;
+          const half = Math.max(1, (prev.end - prev.start) / 2);
+          return clampRange(targetTime - half, targetTime + half);
+        });
+      }
+    }
   }, [navRequest, meta, loadedPath, filePath, clampRange]);
 
   // Column resizers

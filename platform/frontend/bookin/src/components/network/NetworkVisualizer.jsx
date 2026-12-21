@@ -642,6 +642,17 @@ export const NetworkVisualizer = ({ filePath, leftCollapsed, onToggleLeftSidebar
       navRequest.router >= 0 &&
       navRequest.router < routerCount;
 
+    const focusRouterZoom = (routerId) => {
+      const pos = getRouterPosition(routerId);
+      const targetScale = Math.max(4.0, (canvasWidth / 600) * 4.0);
+      setTransformTransition('transform 0.4s cubic-bezier(0.4, 0, 0.2, 1)');
+      setTransform({
+        x: (canvasWidth / 2) - pos.x * targetScale,
+        y: (canvasHeight / 2) - pos.y * targetScale,
+        scale: targetScale,
+      });
+    };
+
     if (hasCycle) {
       let targetTick = Number(navRequest.cycle);
       if (meta.timeline?.ticks) {
@@ -651,16 +662,26 @@ export const NetworkVisualizer = ({ filePath, leftCollapsed, onToggleLeftSidebar
       }
       if (!Number.isNaN(targetTick)) {
         const clamped = Math.max(meta.timeline.startCycle, Math.min(meta.timeline.endCycle, targetTick));
-        seekAndFocusHop(clamped, hasRouter ? navRequest.router : null);
+        if (hasRouter && navRequest.zoom) {
+          setCurrentCycle(clamped);
+          setCycleInput(formatTickDisplay(clamped));
+          focusRouterZoom(navRequest.router);
+        } else {
+          seekAndFocusHop(clamped, hasRouter ? navRequest.router : null);
+        }
       }
     } else if (hasRouter) {
-      const pos = getRouterPosition(navRequest.router);
-      setTransformTransition('transform 0.35s cubic-bezier(0.4, 0, 0.2, 1)');
-      setTransform(prev => ({
-        ...prev,
-        x: (canvasWidth / 2) - pos.x * prev.scale,
-        y: (canvasHeight / 2) - pos.y * prev.scale,
-      }));
+      if (navRequest.zoom) {
+        focusRouterZoom(navRequest.router);
+      } else {
+        const pos = getRouterPosition(navRequest.router);
+        setTransformTransition('transform 0.35s cubic-bezier(0.4, 0, 0.2, 1)');
+        setTransform(prev => ({
+          ...prev,
+          x: (canvasWidth / 2) - pos.x * prev.scale,
+          y: (canvasHeight / 2) - pos.y * prev.scale,
+        }));
+      }
     }
 
     if (hasRouter) {
@@ -687,14 +708,21 @@ export const NetworkVisualizer = ({ filePath, leftCollapsed, onToggleLeftSidebar
               const initialCycle = data.inject?.cycle ?? firstHop?.enterCycle ?? firstHop?.exitCycle;
               const initialRouter = hasRouter ? navRequest.router : (firstHop?.router ?? data.inject?.node);
               if (initialCycle != null) {
-                seekAndFocusHop(initialCycle, initialRouter);
+                if (navRequest.zoom && initialRouter != null) {
+                  setCurrentCycle(initialCycle);
+                  setCycleInput(formatTickDisplay(initialCycle));
+                  setSelectedRouter(initialRouter);
+                  focusRouterZoom(initialRouter);
+                } else {
+                  seekAndFocusHop(initialCycle, initialRouter);
+                }
               }
             }
           })
           .catch(() => { });
       }
     }
-  }, [navRequest, meta, loading, routerCount, filePath, seekAndFocusHop, getRouterPosition, canvasWidth, canvasHeight]);
+  }, [navRequest, meta, loading, routerCount, filePath, seekAndFocusHop, formatTickDisplay, getRouterPosition, canvasWidth, canvasHeight]);
 
   // Build list of routers with layout positions
   const routers = useMemo(() => {

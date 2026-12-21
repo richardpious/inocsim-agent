@@ -2865,7 +2865,9 @@ async def test_vcd_tools_emit_soft_skill_hint_once_per_turn(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_open_logs_and_open_trace_view_tools(test_db, tmp_path):
+async def test_open_logs_and_open_trace_view_tools(test_db, tmp_path, monkeypatch):
+    import routes.vcd_routes as vcd_routes
+
     manager = _DummyManager(test_db, client_id="alice:s1")
     session_dir = tmp_path / "logs" / "alice" / "Study"
     run_with_vcd = session_dir / "run_01_mesh"
@@ -2873,6 +2875,19 @@ async def test_open_logs_and_open_trace_view_tools(test_db, tmp_path):
     run_with_vcd.mkdir(parents=True)
     run_without_vcd.mkdir(parents=True)
     (run_with_vcd / "booksim.vcd.gz").write_bytes(b"fake")
+
+    fake_signals = [
+        {"name": "router_0.in_0.vc_0.occupancy", "sid": "s1", "id": "s1"},
+        {"name": "router_5.in_0.vc_0.occupancy", "sid": "s2", "id": "s2"},
+        {"name": "router_5.in_0.vc_1.occupancy", "sid": "s3", "id": "s3"},
+        {"name": "node_0.link.valid", "sid": "s4", "id": "s4"},
+    ]
+
+    class _FakeWaveIndex:
+        def get_waveform_meta(self):
+            return {"signals": fake_signals}
+
+    monkeypatch.setattr(vcd_routes, "_get_index", lambda path: _FakeWaveIndex())
 
     ctx = ToolContext(
         username="alice",
@@ -2932,10 +2947,10 @@ async def test_open_logs_and_open_trace_view_tools(test_db, tmp_path):
         {"type": "file-preview", "data": "waveform:logs/alice/Study/run_01_mesh/booksim.vcd.gz"},
     )
 
-    # open_trace_view with cycle, router, and flit emits trace-navigate
+    # open_trace_view with cycle, router, flit, and zoom emits trace-navigate
     rn_raw, _, err_n = await execute_tool(
         "open_trace_view",
-        json.dumps({"run_folder": "run_01_mesh", "view": "replay", "cycle": 142, "router": 5, "flit": 18}),
+        json.dumps({"run_folder": "run_01_mesh", "view": "replay", "cycle": 142, "router": 5, "flit": 18, "zoom": True}),
         ctx,
     )
     assert err_n is False
@@ -2943,6 +2958,7 @@ async def test_open_logs_and_open_trace_view_tools(test_db, tmp_path):
     assert rn["cycle"] == 142
     assert rn["router"] == 5
     assert rn["flit"] == 18
+    assert rn["zoom"] is True
     assert manager.sent[-1] == (
         "alice:s1",
         {
@@ -2953,6 +2969,9 @@ async def test_open_logs_and_open_trace_view_tools(test_db, tmp_path):
             "cycle": 142,
             "router": 5,
             "flit": 18,
+            "zoom": True,
+            "add_signals": [],
+            "remove_signals": [],
         },
     )
 
@@ -2974,8 +2993,77 @@ async def test_open_logs_and_open_trace_view_tools(test_db, tmp_path):
             "cycle": 80,
             "router": None,
             "flit": None,
+            "zoom": False,
+            "add_signals": [],
+            "remove_signals": [],
         },
     )
+
+    # open_trace_view waveform add_signals (glob + exact) & remove_signals (clear all)
+    rsig_raw, _, err_sig = await execute_tool(
+        "open_trace_view",
+        json.dumps({
+            "run_folder": "run_01_mesh",
+            "view": "waveform",
+            "remove_signals": ["*"],
+            "add_signals": ["router_5.*.occupancy", "node_0.link.valid"],
+        }),
+        ctx,
+    )
+    assert err_sig is False
+    rsig = json.loads(rsig_raw)
+    assert rsig["removed_signals"] == ["*"]
+    assert rsig["added_signals"] == [
+        "router_5.in_0.vc_0.occupancy",
+        "router_5.in_0.vc_1.occupancy",
+        "node_0.link.valid",
+    ]
+    assert manager.sent[-1][1]["add_signals"] == rsig["added_signals"]
+    assert manager.sent[-1][1]["remove_signals"] == ["*"]
+
+    # open_trace_view waveform remove specific signal by substring
+    rrem_raw, _, err_rem = await execute_tool(
+        "open_trace_view",
+        json.dumps({
+            "run_folder": "run_01_mesh",
+            "view": "waveform",
+            "remove_signals": ["vc_1.occupancy"],
+        }),
+        ctx,
+    )
+    assert err_rem is False
+    assert json.loads(rrem_raw)["removed_signals"] == ["router_5.in_0.vc_1.occupancy"]
+
+    # unmatched add_signals returns error + sample_signals
+    rmiss_raw, _, err_miss = await execute_tool(
+        "open_trace_view",
+        json.dumps({"run_folder": "run_01_mesh", "view": "waveform", "add_signals": ["no_such_sig"]}),
+        ctx,
+    )
+    assert err_miss is True
+    assert "router_0.in_0.vc_0.occupancy" in json.loads(rmiss_raw)["sample_signals"]
+
+    # rejects add/remove signals on replay view
+    _, _, err_sig_rep = await execute_tool(
+        "open_trace_view",
+        json.dumps({"run_folder": "run_01_mesh", "view": "replay", "add_signals": ["node_0"]}),
+        ctx,
+    )
+    assert err_sig_rep is True
+
+    # open_trace_view rejects zoom on waveform or without router/flit
+    _, _, err_zwave = await execute_tool(
+        "open_trace_view",
+        json.dumps({"run_folder": "run_01_mesh", "view": "waveform", "router": 0, "zoom": True}),
+        ctx,
+    )
+    assert err_zwave is True
+    _, _, err_zno = await execute_tool(
+        "open_trace_view",
+        json.dumps({"run_folder": "run_01_mesh", "view": "replay", "zoom": True}),
+        ctx,
+    )
+    assert err_zno is True
 
     # open_trace_view rejects invalid negative/bool cycle
     _, _, err_neg = await execute_tool(

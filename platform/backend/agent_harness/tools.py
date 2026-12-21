@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass, field
+import fnmatch
 import json
 import logging
 import os
@@ -72,6 +73,7 @@ KNOWLEDGE_DOCS: dict[str, str] = {
     "platform": "PLATFORM_KNOWLEDGE.md",
 }
 _MAX_KNOWLEDGE_QUERY_CHARS = 12_000
+_MAX_WAVEFORM_SIGNALS_ADD = 50
 _VCD_SKILL_HINT = (
     "Tip: call load_skill('vcd-analysis') for VCD event semantics and stall-debugging workflow."
 )
@@ -920,6 +922,55 @@ def _parse_optional_nonneg_int(args: dict, key: str) -> tuple[int | None, str | 
     return val, None
 
 
+def _normalize_signal_list(raw: Any, key: str) -> tuple[list[str], str | None]:
+    if raw is None:
+        return [], None
+    if isinstance(raw, str):
+        items = [raw]
+    elif isinstance(raw, list) and all(isinstance(x, str) for x in raw):
+        items = raw
+    else:
+        return [], f"Parameter '{key}' must be a list of signal name/pattern strings."
+    cleaned = [s.strip() for s in items if s.strip()]
+    return cleaned, None
+
+
+def _resolve_waveform_signal_names(
+    all_signals: list[dict[str, Any]],
+    patterns: list[str],
+    *,
+    cap: int | None = None,
+) -> tuple[list[str], list[str]]:
+    """Resolve exact names or glob patterns against waveform metadata signals."""
+    matched: list[str] = []
+    seen: set[str] = set()
+    unmatched: list[str] = []
+    for pat in patterns:
+        pat_l = pat.lower()
+        is_glob = ("*" in pat) or ("?" in pat)
+        hits = []
+        for sig in all_signals:
+            name = str(sig.get("name") or "")
+            if not name:
+                continue
+            name_l = name.lower()
+            if is_glob:
+                if fnmatch.fnmatch(name_l, pat_l):
+                    hits.append(name)
+            elif name_l == pat_l or pat_l in name_l:
+                hits.append(name)
+        if not hits:
+            unmatched.append(pat)
+            continue
+        for h in hits:
+            if h not in seen:
+                if cap is not None and len(matched) >= cap:
+                    break
+                seen.add(h)
+                matched.append(h)
+    return matched, unmatched
+
+
 async def _tool_open_trace_view(args: dict, ctx: ToolContext) -> str:
     raw_target = str(args.get("run_folder") or args.get("path") or "").strip()
     view = str(args.get("view") or "").strip().lower()
@@ -943,6 +994,29 @@ async def _tool_open_trace_view(args: dict, ctx: ToolContext) -> str:
     flit, err = _parse_optional_nonneg_int(args, "flit")
     if err:
         return json.dumps({"success": False, "error": err})
+    zoom = bool(args.get("zoom", False))
+    if zoom and view != "replay":
+        return json.dumps({
+            "success": False,
+            "error": "Parameter 'zoom' is only supported when view='replay'.",
+        })
+    if zoom and router is None and flit is None:
+        return json.dumps({
+            "success": False,
+            "error": "Parameter 'zoom' requires 'router' (or 'flit') to zoom into.",
+        })
+
+    add_patterns, err = _normalize_signal_list(args.get("add_signals"), "add_signals")
+    if err:
+        return json.dumps({"success": False, "error": err})
+    remove_patterns, err = _normalize_signal_list(args.get("remove_signals"), "remove_signals")
+    if err:
+        return json.dumps({"success": False, "error": err})
+    if (add_patterns or remove_patterns) and view != "waveform":
+        return json.dumps({
+            "success": False,
+            "error": "Parameters 'add_signals' and 'remove_signals' are only supported when view='waveform'.",
+        })
 
     abs_vcd = _resolve_vcd_path(raw_target, ctx)
     if not abs_vcd:
@@ -952,9 +1026,36 @@ async def _tool_open_trace_view(args: dict, ctx: ToolContext) -> str:
             "available_runs": _list_session_run_folders(ctx.session_dir),
         })
 
+    resolved_add: list[str] = []
+    resolved_remove: list[str] = []
+    unmatched_add: list[str] = []
+    clear_all_signals = "*" in remove_patterns
+    if add_patterns or (remove_patterns and not clear_all_signals):
+        from routes.vcd_routes import _get_index
+
+        def _load_meta_signals() -> list[dict[str, Any]]:
+            idx = _get_index(abs_vcd)
+            return list(idx.get_waveform_meta().get("signals") or [])
+
+        all_signals = await asyncio.to_thread(_load_meta_signals)
+        if add_patterns:
+            resolved_add, unmatched_add = _resolve_waveform_signal_names(
+                all_signals, add_patterns, cap=_MAX_WAVEFORM_SIGNALS_ADD
+            )
+            if not resolved_add and not remove_patterns and unmatched_add:
+                sample = [str(s.get("name") or "") for s in all_signals[:12] if s.get("name")]
+                return json.dumps({
+                    "success": False,
+                    "error": f"No signals matched: {', '.join(unmatched_add)}",
+                    "sample_signals": sample,
+                })
+        if remove_patterns and not clear_all_signals:
+            resolved_remove, _ = _resolve_waveform_signal_names(all_signals, remove_patterns)
+
+    send_remove = ["*"] if clear_all_signals else resolved_remove
     rel_vcd = os.path.relpath(abs_vcd, ctx.project_root).replace(os.sep, "/")
     tab_path = f"waveform:{rel_vcd}" if view == "waveform" else rel_vcd
-    has_nav = any(v is not None for v in (cycle, router, flit))
+    has_nav = any(v is not None for v in (cycle, router, flit)) or zoom or bool(resolved_add) or bool(send_remove)
     if ctx.manager:
         await ctx.manager.send_personal_message(
             {"type": "file-preview", "data": tab_path},
@@ -970,6 +1071,9 @@ async def _tool_open_trace_view(args: dict, ctx: ToolContext) -> str:
                     "cycle": cycle,
                     "router": router,
                     "flit": flit,
+                    "zoom": zoom,
+                    "add_signals": resolved_add,
+                    "remove_signals": send_remove,
                 },
                 ctx.compound_key,
             )
@@ -985,6 +1089,14 @@ async def _tool_open_trace_view(args: dict, ctx: ToolContext) -> str:
         payload["router"] = router
     if flit is not None:
         payload["flit"] = flit
+    if zoom:
+        payload["zoom"] = True
+    if resolved_add:
+        payload["added_signals"] = resolved_add
+    if unmatched_add:
+        payload["unmatched_signals"] = unmatched_add
+    if send_remove:
+        payload["removed_signals"] = send_remove
     return json.dumps(payload)
 
 
@@ -1565,7 +1677,7 @@ TOOL_SPECS: list[tuple[dict, Any]] = [
             "type": "function",
             "function": {
                 "name": "open_trace_view",
-                "description": "Opens either the Network Visualizer ('replay') or Waveform View ('waveform') tab for a simulation run containing a .vcd/.vcd.gz trace, optionally seeking to a cycle and selecting a router or flit.",
+                "description": "Opens either the Network Visualizer ('replay') or Waveform View ('waveform') tab for a simulation run containing a .vcd/.vcd.gz trace. Supports seeking to a cycle, selecting/zooming a router or flit (replay), and adding/removing waveform signals (waveform).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1574,6 +1686,9 @@ TOOL_SPECS: list[tuple[dict, Any]] = [
                         "cycle": {"type": "integer", "description": "Optional cycle/tick to seek to."},
                         "router": {"type": "integer", "description": "Optional router ID to select and focus (replay view)."},
                         "flit": {"type": "integer", "description": "Optional flit ID to highlight and trace (replay view)."},
+                        "zoom": {"type": "boolean", "description": "If true, zoom into the router's high-detail internal view (replay view; requires 'router' or 'flit')."},
+                        "add_signals": {"type": "array", "items": {"type": "string"}, "description": "Optional signal names or glob/substring patterns to add to Waveform View (capped at 50 per call)."},
+                        "remove_signals": {"type": "array", "items": {"type": "string"}, "description": "Optional signal names, patterns, or ['*'] (clear all) to remove from Waveform View."},
                     },
                     "required": ["run_folder", "view"],
                 },
