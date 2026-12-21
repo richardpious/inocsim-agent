@@ -46,8 +46,8 @@ export const RouterDetailsCard = ({
   const expIn = events?.exp_in?.filter(x => x.router === routerId) || [];
   const expOut = events?.exp_out?.filter(x => x.router === routerId) || [];
 
-  // Compute effective per-VC stats: occupancy = max(rawOcc, detectedFlits)
-  // This ensures the count, flit list, and progress bar all agree.
+  // Use BookSim's reported end-of-cycle vc_occ as the source of truth for occupancy
+  // counts and progress bars (pipeline/vc_state can reference flits exiting during SA).
   const effectiveStats = useMemo(() => {
     // Build raw occ lookup from vc_occ events
     const routerOccs = events?.vc_occ?.filter(v => v.router === routerId) || [];
@@ -66,7 +66,7 @@ export const RouterDetailsCard = ({
       for (let vc = 0; vc < numVCs; vc++) {
         const rawOcc = rawOccMap[`${port}-${vc}`] || 0;
 
-        // Detect flits from VC state and pipeline (same logic as old getFlitsInVC)
+        // Detect flits from VC state and pipeline for display labels only
         const flits = new Set();
         vcStates.forEach(v => {
           if (v.port === port && v.vc === vc && v.flit != null && v.flit >= 0) {
@@ -80,9 +80,8 @@ export const RouterDetailsCard = ({
         });
 
         const flitList = Array.from(flits);
-        const effOcc = Math.max(rawOcc, flitList.length);
-        vcs[vc] = { occ: effOcc, rawOcc, flitList };
-        portOcc += effOcc;
+        vcs[vc] = { occ: rawOcc, rawOcc, flitList };
+        portOcc += rawOcc;
       }
 
       portStats[port] = { occ: portOcc, max: numVCs * vcBufSize, vcs };

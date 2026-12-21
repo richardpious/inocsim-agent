@@ -100,13 +100,8 @@ export const RouterHighZoom = ({ routerId, events, meta, selectedFlit }) => {
       }
     });
 
-    // Compute effective occ = max(rawOcc, detected flit count)
-    for (let i = 0; i < numPorts; i++) {
-      for (let j = 0; j < numVCs; j++) {
-        const vc = data[i].vcs[j];
-        vc.occ = Math.max(vc.occ, vc.flits.size);
-      }
-    }
+    // Keep vc.occ strictly equal to BookSim's reported end-of-cycle vc_occ.
+    // (Pipeline/vc_state entries can still reference a flit that already left during SA.)
 
     return data;
   }, [vcStates, vcOccs, pipeline, numPorts, numVCs, selectedFlit]);

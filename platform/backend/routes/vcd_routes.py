@@ -195,6 +195,7 @@ class VCDIndex:
         self.topology_type = "mesh"
         self.network_file: Optional[str] = None
         self.traffic_pattern = "uniform"
+        self.vc_buf_size = 8
         self.anynet_router_map: Dict[int, Dict[int, int]] = {}
 
         self._flat_inject = []
@@ -817,6 +818,12 @@ class VCDIndex:
                 traffic_match = re.search(r'^\s*traffic\s*=\s*([^;\n]+);', cfg_text, re.MULTILINE)
                 if traffic_match:
                     self.traffic_pattern = traffic_match.group(1).strip().strip('"').strip("'")
+
+                vc_buf_match = re.search(r'^\s*vc_buf_size\s*=\s*(\d+)\s*;', cfg_text, re.MULTILINE)
+                if vc_buf_match and int(vc_buf_match.group(1)) >= 1:
+                    self.vc_buf_size = int(vc_buf_match.group(1))
+                elif self.peak_vc_occ:
+                    self.vc_buf_size = max(8, max(self.peak_vc_occ.values()))
 
                 if self.topology_type == "anynet":
                     net_file_match = re.search(r'^\s*network_file\s*=\s*([^;\n]+);', cfg_text, re.MULTILINE)
@@ -2266,6 +2273,7 @@ def vcd_meta(path: str = Query(..., description="Relative path to .vcd file")):
                 "nodes": index.nodes,
                 "ports": index.ports,
                 "vcs": index.vcs,
+                "vcBufSize": max(index.vc_buf_size, max(index.peak_vc_occ.values(), default=0)),
                 "k": index.k,
                 "n": 2,
                 "type": index.topology_type,
