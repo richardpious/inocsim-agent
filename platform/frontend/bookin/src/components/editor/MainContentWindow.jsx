@@ -11,11 +11,20 @@ const SimulationRunner = lazy(() => import('../simulation/SimulationRunner').the
 
 const getTabLabel = (path) => {
   if (path.startsWith('simulation-runner:')) return 'Simulation Runner';
-  if (path.startsWith('logs-viewer:')) return 'Logs';
+  if (path.startsWith('logs-viewer:')) {
+    const parts = path.slice('logs-viewer:'.length).split('/').filter(Boolean);
+    const sessionName = parts.length > 0 ? parts[parts.length - 1] : '';
+    return sessionName ? `Logs - ${sessionName}` : 'Logs';
+  }
   if (path.startsWith('waveform:')) {
     const parts = path.slice('waveform:'.length).split('/').filter(Boolean);
     const runName = parts.length >= 2 ? parts[parts.length - 2] : (parts[0] || '');
     return runName ? `Waveform - ${runName}` : 'Waveform';
+  }
+  if (path.endsWith('.vcd') || path.endsWith('.vcd.gz')) {
+    const parts = path.split('/').filter(Boolean);
+    const runName = parts.length >= 2 ? parts[parts.length - 2] : (parts[0] || '');
+    return runName ? `NocView - ${runName}` : 'NocView';
   }
   if (path.startsWith('docs/')) return 'Docs';
   return path.split('/').pop();
