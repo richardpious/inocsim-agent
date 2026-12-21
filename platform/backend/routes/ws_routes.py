@@ -59,17 +59,26 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str, token: str = 
             # Check if it's a JSON command
             is_silent = False
             message = message_text
+            ui_context = None
             try:
                 data = json.loads(message_text)
-                if isinstance(data, dict) and data.get("type") == "ping":
-                    await websocket.send_text(json.dumps({"type": "pong"}))
-                    continue
-                if isinstance(data, dict) and data.get("type") == "abort":
-                    await agent_harness.abort(username, client_id, manager)
-                    continue
-                elif isinstance(data, dict) and data.get("type") == "internal-command":
-                    is_silent = True
-                    message = data.get("text", "")
+                if isinstance(data, dict):
+                    msg_type = data.get("type")
+                    if msg_type == "ping":
+                        await websocket.send_text(json.dumps({"type": "pong"}))
+                        continue
+                    if msg_type == "abort":
+                        await agent_harness.abort(username, client_id, manager)
+                        continue
+                    if msg_type == "internal-command":
+                        is_silent = True
+                        message = data.get("text", "")
+                        if isinstance(data.get("ui_context"), dict):
+                            ui_context = data.get("ui_context")
+                    elif msg_type == "chat":
+                        message = data.get("text", "")
+                        if isinstance(data.get("ui_context"), dict):
+                            ui_context = data.get("ui_context")
             except json.JSONDecodeError:
                 pass
 
@@ -83,6 +92,7 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str, token: str = 
                     chat_db=chat_db,
                     busy_sessions=busy_sessions,
                     persist_user_message=not is_silent,
+                    ui_context=ui_context,
                 )
 
                 if not is_silent:

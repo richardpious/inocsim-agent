@@ -60,7 +60,9 @@ function App() {
   const [toasts, setToasts] = useState([]);
   const [gitStatus, setGitStatus] = useState(null);
   const [gitRevision, setGitRevision] = useState(0);
+  const [logsUpdate, setLogsUpdate] = useState({ revision: 0, path: '' });
   const editorGetterRef = useRef(null);
+  const editorLineGetterRef = useRef(null);
 
   const showToast = useCallback((message, type = 'success') => {
     const id = Date.now() + Math.random();
@@ -221,12 +223,32 @@ function App() {
     }
   }, [username, reloadBooksimOpenFiles]);
 
+  const getUiContext = useCallback(() => ({
+    active_file: activeFile || null,
+    open_files: openFiles.slice(0, 15),
+    dirty_files: Object.entries(dirtyFiles)
+      .filter(([, isDirty]) => isDirty)
+      .map(([path]) => path)
+      .slice(0, 15),
+    git_branch: gitStatus?.current_branch || null,
+    active_line: editorLineGetterRef.current?.() || activeLine || null,
+  }), [activeFile, openFiles, dirtyFiles, gitStatus, activeLine]);
+
+  const handleLogsChanged = useCallback((rawPath) => {
+    setLogsUpdate((prev) => ({
+      revision: prev.revision + 1,
+      path: typeof rawPath === 'string' ? rawPath : '',
+    }));
+  }, []);
+
   const { messages, isLoading, isConnecting, handleSend, handleAbort, setMessages, messagesEndRef } = useChatManagement(
     sessionId,
     handleOpenFilePreview,
     handleSilentFileUpdate,
     token,
-    handleGitStatusChanged
+    handleGitStatusChanged,
+    getUiContext,
+    handleLogsChanged
   );
 
   const { handleModelChange, handleThinkingLevelChange } = useAgentSettings(token, username, sessionId);
@@ -327,6 +349,8 @@ function App() {
           sessions={sessions}
           sessionId={sessionId}
           editorGetterRef={editorGetterRef}
+          editorLineGetterRef={editorLineGetterRef}
+          logsUpdate={logsUpdate}
           onAddMessage={(msg) => {
             // Update sender to 'agent' to match CSS and DB conventions
             setMessages((prev) => [...prev, { id: Date.now(), sender: 'agent', text: msg, isStatus: true, isComplete: true }]);

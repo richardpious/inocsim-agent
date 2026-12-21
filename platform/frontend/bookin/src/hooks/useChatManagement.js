@@ -3,7 +3,7 @@ import { fetchChatHistory } from '../utils/historyUtils';
 import { setupWebSocket } from '../utils/wsUtils';
 import { isTokenExpired, notifyAuthExpired } from '../utils/authUtils';
 
-export const useChatManagement = (sessionId, handleOpenFilePreview, handleSilentFileUpdate, token, handleGitStatusChanged) => {
+export const useChatManagement = (sessionId, handleOpenFilePreview, handleSilentFileUpdate, token, handleGitStatusChanged, getUiContext, handleLogsChanged) => {
   const [messages, setMessages] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
   const [isConnecting, setIsConnecting] = useState(true);
@@ -12,12 +12,16 @@ export const useChatManagement = (sessionId, handleOpenFilePreview, handleSilent
   const handleOpenFilePreviewRef = useRef(handleOpenFilePreview);
   const handleSilentFileUpdateRef = useRef(handleSilentFileUpdate);
   const handleGitStatusChangedRef = useRef(handleGitStatusChanged);
+  const getUiContextRef = useRef(getUiContext);
+  const handleLogsChangedRef = useRef(handleLogsChanged);
 
   useEffect(() => {
     handleOpenFilePreviewRef.current = handleOpenFilePreview;
     handleSilentFileUpdateRef.current = handleSilentFileUpdate;
     handleGitStatusChangedRef.current = handleGitStatusChanged;
-  }, [handleOpenFilePreview, handleSilentFileUpdate, handleGitStatusChanged]);
+    getUiContextRef.current = getUiContext;
+    handleLogsChangedRef.current = handleLogsChanged;
+  }, [handleOpenFilePreview, handleSilentFileUpdate, handleGitStatusChanged, getUiContext, handleLogsChanged]);
 
   useEffect(() => {
     if (!sessionId || !token) {
@@ -105,7 +109,8 @@ export const useChatManagement = (sessionId, handleOpenFilePreview, handleSilent
         setIsLoading,
         (data) => handleOpenFilePreviewRef.current(data),
         (data) => handleSilentFileUpdateRef.current(data),
-        (status) => handleGitStatusChangedRef.current?.(status)
+        (status) => handleGitStatusChangedRef.current?.(status),
+        (path) => handleLogsChangedRef.current?.(path)
       );
       currentWs = ws;
       setSocket(ws);
@@ -187,11 +192,20 @@ export const useChatManagement = (sessionId, handleOpenFilePreview, handleSilent
       }
       setIsLoading(true);
 
-      // Determine if we should send a JSON object for silent commands
+      const uiContext = getUiContextRef.current?.() || null;
+
+      // Determine if we should send a JSON object for silent commands or UI context
       if (metadata.silent) {
         socket.send(JSON.stringify({
           type: 'internal-command',
-          text: text
+          text: text,
+          ...(uiContext && { ui_context: uiContext })
+        }));
+      } else if (uiContext) {
+        socket.send(JSON.stringify({
+          type: 'chat',
+          text: text,
+          ui_context: uiContext
         }));
       } else {
         socket.send(text);

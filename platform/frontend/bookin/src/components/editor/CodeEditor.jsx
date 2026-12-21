@@ -6,9 +6,21 @@ import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import 'github-markdown-css/github-markdown-dark.css';
 
-export const CodeEditor = React.memo(({ filePath, content, activeLine, onFileClick, onToast, onEditContent, onUpdateFile, onEditorReady }) => {
+export const CodeEditor = React.memo(({ filePath, content, activeLine, onFileClick, onToast, onEditContent, onUpdateFile, onEditorReady, editorLineGetterRef }) => {
   const editorRef = useRef(null);
   const monaco = useMonaco();
+  const isMarkdown = filePath.toLowerCase().endsWith('.md');
+
+  useEffect(() => {
+    if (isMarkdown && editorLineGetterRef) {
+      editorLineGetterRef.current = null;
+    }
+    return () => {
+      if (editorLineGetterRef) {
+        editorLineGetterRef.current = null;
+      }
+    };
+  }, [isMarkdown, editorLineGetterRef]);
   const saveFile = async (currentContent) => {
     try {
       if (onUpdateFile) {
@@ -29,6 +41,10 @@ export const CodeEditor = React.memo(({ filePath, content, activeLine, onFileCli
     
     if (onEditorReady) {
       onEditorReady(() => editor.getValue());
+    }
+
+    if (editorLineGetterRef) {
+      editorLineGetterRef.current = () => editorRef.current?.getPosition()?.lineNumber || null;
     }
 
     editor.addCommand(monacoInstance.KeyMod.CtrlCmd | monacoInstance.KeyCode.KeyS, () => {

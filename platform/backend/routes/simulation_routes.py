@@ -116,6 +116,12 @@ async def monitor_simulation(
                         break
             except Exception as e:
                 logger.warning(f"Error initiating background VCD indexing: {e}")
+
+            complete_msg = {"type": "simulation-completed", "path": rel_run_dir}
+            if username:
+                await manager.send_to_user(username, complete_msg)
+            else:
+                await manager.broadcast(complete_msg)
     finally:
         if not log_file.closed:
             log_file.close()

@@ -10,6 +10,7 @@ async def chat_endpoint(request: Request, user_id: int = Depends(verify_token)):
     data = await request.json()
     session_id = data.get("session_id")
     message = data.get("message")
+    ui_context = data.get("ui_context") if isinstance(data.get("ui_context"), dict) else None
     chat_db = request.app.state.chat_db
     agent_harness = request.app.state.agent_harness
     manager = request.app.state.manager
@@ -35,6 +36,7 @@ async def chat_endpoint(request: Request, user_id: int = Depends(verify_token)):
             chat_db=chat_db,
             busy_sessions=busy_sessions,
             persist_user_message=True,
+            ui_context=ui_context,
         )
         return {"message": "Message sent"}
     except SessionBusyError as busy_err:

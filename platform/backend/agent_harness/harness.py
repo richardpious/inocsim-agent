@@ -86,6 +86,107 @@ _PROMPT_DOCS = (
 )
 
 
+MAX_UI_TABS = 15
+MAX_UI_STR_CHARS = 160
+
+
+def _sanitize_ui_text(value: Any, max_chars: int = MAX_UI_STR_CHARS) -> str:
+    """Collapse whitespace/newlines and cap length for untrusted client UI strings."""
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split())[:max_chars]
+
+
+def _normalize_ui_path(raw_path: str, username: str, session_title: str) -> str:
+    """Strip user/session workspace prefixes so UI paths stay readable and non-internal."""
+    path = raw_path.strip().replace("\\", "/")
+    session_prefix = f"logs/{username}/{session_title}/"
+    user_prefix = f"logs/{username}/"
+    if path.startswith(session_prefix):
+        return path[len(session_prefix):]
+    if path.startswith(user_prefix):
+        return path[len(user_prefix):]
+    return path
+
+
+def _format_ui_tab(raw_path: Any, username: str, session_title: str) -> tuple[str, bool]:
+    """Return (display_label, is_virtual_tab) for an open UI tab path."""
+    cleaned = _sanitize_ui_text(raw_path)
+    if not cleaned:
+        return "", True
+    if cleaned.startswith("simulation-runner:"):
+        return "Simulation Runner", True
+    if cleaned.startswith("logs-viewer:"):
+        return "Logs", True
+    if cleaned.startswith("waveform:"):
+        target = _normalize_ui_path(cleaned[len("waveform:"):], username, session_title)
+        return (f"Waveform View ({target})" if target else "Waveform View"), True
+    if cleaned.endswith((".vcd", ".vcd.gz")):
+        target = _normalize_ui_path(cleaned, username, session_title)
+        return f"Simulation Replay ({target})", True
+    if cleaned.startswith("docs/"):
+        return f"Docs ({cleaned[len('docs/'):]})", True
+    return _normalize_ui_path(cleaned, username, session_title), False
+
+
+def _format_ui_context(
+    ui_context: dict[str, Any] | None, username: str, session_title: str
+) -> str:
+    """Format a compact, sanitized summary of the user's open UI state."""
+    if not isinstance(ui_context, dict) or not ui_context:
+        return ""
+
+    dirty_raw = ui_context.get("dirty_files")
+    dirty_set = {
+        _sanitize_ui_text(p)
+        for p in (dirty_raw[:MAX_UI_TABS] if isinstance(dirty_raw, list) else ())
+        if isinstance(p, str) and p.strip()
+    }
+
+    lines: list[str] = []
+    active_raw = ui_context.get("active_file")
+    active_clean = _sanitize_ui_text(active_raw)
+    if active_clean:
+        label, is_virtual = _format_ui_tab(active_clean, username, session_title)
+        if label:
+            tags: list[str] = []
+            active_line = ui_context.get("active_line")
+            if (
+                not is_virtual
+                and isinstance(active_line, int)
+                and not isinstance(active_line, bool)
+                and active_line > 0
+            ):
+                tags.append(f"line {active_line}")
+            if active_clean in dirty_set:
+                tags.append("unsaved changes")
+            suffix = f" ({', '.join(tags)})" if tags else ""
+            lines.append(f"- Active tab: {label}{suffix}")
+
+    open_raw = ui_context.get("open_files")
+    if isinstance(open_raw, list):
+        other_tabs: list[str] = []
+        seen: set[str] = {active_clean} if active_clean else set()
+        for item in open_raw[:MAX_UI_TABS]:
+            cleaned = _sanitize_ui_text(item)
+            if not cleaned or cleaned in seen:
+                continue
+            seen.add(cleaned)
+            label, _ = _format_ui_tab(cleaned, username, session_title)
+            if label:
+                if cleaned in dirty_set:
+                    label = f"{label} (unsaved)"
+                other_tabs.append(label)
+        if other_tabs:
+            lines.append(f"- Other open tabs: {', '.join(other_tabs)}")
+
+    git_branch = _sanitize_ui_text(ui_context.get("git_branch"), max_chars=80)
+    if git_branch:
+        lines.append(f"- BookSim branch: {git_branch}")
+
+    return "\n".join(lines)
+
+
 class SessionBusyError(RuntimeError):
     """Raised when a run is requested for a session that already has an active run."""
 
@@ -249,7 +350,12 @@ class AgentHarness:
         sections.append(runtime_note)
         return "\n\n---\n\n".join(sections)
 
-    def _build_session_context_note(self, username: str, session_title: str) -> str:
+    def _build_session_context_note(
+        self,
+        username: str,
+        session_title: str,
+        ui_context: dict[str, Any] | None = None,
+    ) -> str:
         """Build per-user/per-session dynamic context kept outside the static system prompt."""
         parts = [f"Active session: `{session_title}`"]
         user_mem = os.path.join(self._project_root, "logs", username, "MEMORY.md")
@@ -262,6 +368,9 @@ class AgentHarness:
                     parts.append(f"## MEMORY.md\n{mem_text}")
             except OSError:
                 pass
+        ui_block = _format_ui_context(ui_context, username, session_title)
+        if ui_block:
+            parts.append(f"## UI Context\n{ui_block}")
         return "[Session Context]\n" + "\n\n".join(parts)
 
     @staticmethod
@@ -308,7 +417,7 @@ class AgentHarness:
             removed = body.pop(0)
             total -= cls._message_char_len(removed)
             anchor_idx -= 1
-            while anchor_idx > 0 and body[0].get("role") == "assistant":
+            while anchor_idx > 0 and body[0].get("role") in ("assistant", "tool"):
                 removed_asst = body.pop(0)
                 total -= cls._message_char_len(removed_asst)
                 anchor_idx -= 1
@@ -499,6 +608,54 @@ class AgentHarness:
         digest = cls._format_tool_result_digest(name, result_raw, is_error, status)
         return f"- {name}({args_str}) -> {digest}"
 
+    @classmethod
+    def _reconstruct_tool_messages(
+        cls, raw_tools: list[str], turn_idx: int
+    ) -> list[dict[str, Any]]:
+        """Reconstruct structured assistant(tool_calls) + tool digest messages for history."""
+        tool_calls: list[dict[str, Any]] = []
+        tool_msgs: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for raw_message in raw_tools:
+            try:
+                obj = json.loads(raw_message)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            name = str(obj.get("name") or obj.get("title") or "tool")
+            args = obj.get("meta") if obj.get("meta") is not None else obj.get("args")
+            if isinstance(args, dict):
+                compact_args = {
+                    k: v for k, v in args.items() if k not in _BULKY_TOOL_ARGS and v is not None
+                }
+            else:
+                compact_args = {}
+            raw_id = obj.get("toolCallId")
+            tc_id = str(raw_id).strip() if raw_id else f"hist_{turn_idx}_{len(tool_calls)}"
+            if tc_id in seen_ids:
+                tc_id = f"{tc_id}_{len(tool_calls)}"
+            seen_ids.add(tc_id)
+            is_error = bool(obj.get("isError"))
+            status = str(obj.get("status") or ("failed" if is_error else "completed"))
+            digest = cls._format_tool_result_digest(name, obj.get("result"), is_error, status)
+            tool_calls.append({
+                "id": tc_id,
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": json.dumps(compact_args, ensure_ascii=False),
+                },
+            })
+            tool_msgs.append({
+                "role": "tool",
+                "tool_call_id": tc_id,
+                "content": digest,
+            })
+        if not tool_calls:
+            return []
+        return [{"role": "assistant", "content": "", "tool_calls": tool_calls}, *tool_msgs]
+
     def _build_messages(
         self,
         chat_db,
@@ -556,34 +713,30 @@ class AgentHarness:
             else:
                 raw_turns.append({"role": "user", "content": user_message, "tools": []})
 
-        turns: list[dict] = []
-        for t in raw_turns:
+        turns: list[dict[str, Any]] = []
+        for turn_idx, t in enumerate(raw_turns):
             content = t["content"]
             if t["role"] == "assistant" and t["tools"]:
-                lines = [
-                    line
-                    for raw_tool in t["tools"]
-                    if (line := self._summarize_tool_row(raw_tool))
-                ]
-                if lines:
-                    header = "[Previous turn actions (internal context; do not name tools to the user)]"
-                    digest = "\n".join([header, *lines])
-                    content = f"{digest}\n\n{content}" if content else digest
-                elif not content:
+                tool_block = self._reconstruct_tool_messages(t["tools"], turn_idx)
+                turns.extend(tool_block)
+                if content:
+                    turns.append({"role": "assistant", "content": content})
+                elif not tool_block:
                     continue
-            turns.append({"role": t["role"], "content": content})
+            else:
+                turns.append({"role": t["role"], "content": content})
 
-        # Trim oldest turns if total history exceeds high-water budget, dropping to low-water target
+        # Trim oldest messages if total history exceeds high-water budget, dropping to low-water target
         history_budget = min(MAX_HISTORY_CHARS, max(20_000, MAX_CONTEXT_CHARS - len(system_prompt)))
-        total_chars = sum(len(t["content"]) for t in turns)
+        total_chars = sum(self._message_char_len(m) for m in turns)
         if total_chars > history_budget:
             target_chars = int(history_budget * COMPACTION_LOW_WATER_RATIO)
             while len(turns) > 1 and total_chars > target_chars:
                 removed = turns.pop(0)
-                total_chars -= len(removed["content"])
+                total_chars -= self._message_char_len(removed)
 
-        # Ensure conversation starts with a user message after trimming
-        while len(turns) > 1 and turns[0]["role"] == "assistant":
+        # Ensure conversation starts with a user message and has no orphaned tool results
+        while len(turns) > 1 and turns[0]["role"] in ("assistant", "tool"):
             turns.pop(0)
 
         if session_context and turns and turns[-1]["role"] == "user":
@@ -720,6 +873,7 @@ class AgentHarness:
         busy_sessions: set[str],
         *,
         persist_user_message: bool = False,
+        ui_context: dict[str, Any] | None = None,
     ) -> asyncio.Task:
         """Start an agent turn in the background and return its asyncio.Task."""
         uname = username or "default"
@@ -762,6 +916,7 @@ class AgentHarness:
                     manager=manager,
                     chat_db=chat_db,
                     busy_sessions=busy_sessions,
+                    ui_context=ui_context,
                 )
             )
             self._active_tasks[compound_key] = task
@@ -777,6 +932,7 @@ class AgentHarness:
         manager,
         chat_db,
         busy_sessions: set[str],
+        ui_context: dict[str, Any] | None = None,
     ) -> None:
         turn_id = uuid.uuid4().hex[:12]
         turn_start_t = time.monotonic()
@@ -789,7 +945,9 @@ class AgentHarness:
             thinking_level = settings.get("thinking_level") or "medium"
 
             system_prompt = await asyncio.to_thread(self._build_system_prompt, username, session_title)
-            session_context = await asyncio.to_thread(self._build_session_context_note, username, session_title)
+            session_context = await asyncio.to_thread(
+                self._build_session_context_note, username, session_title, ui_context
+            )
             messages = await asyncio.to_thread(
                 self._build_messages,
                 chat_db,

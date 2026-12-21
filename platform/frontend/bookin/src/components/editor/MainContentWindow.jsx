@@ -21,7 +21,7 @@ const getTabLabel = (path) => {
   return path.split('/').pop();
 };
 
-export const MainContentWindow = ({ openFiles, activeFile, activeLine, fileContents, dirtyFiles, isLoading, onTabClick, onCloseTab, onUpdateFile, onEditContent, onFileClick, onSendMessage, onAddMessage, onToast, leftCollapsed, onToggleLeftSidebar, forceCollapseBoth, forceExpandBoth, sessions, sessionId, editorGetterRef }) => {
+export const MainContentWindow = ({ openFiles, activeFile, activeLine, fileContents, dirtyFiles, isLoading, onTabClick, onCloseTab, onUpdateFile, onEditContent, onFileClick, onSendMessage, onAddMessage, onToast, leftCollapsed, onToggleLeftSidebar, forceCollapseBoth, forceExpandBoth, sessions, sessionId, editorGetterRef, editorLineGetterRef, logsUpdate }) => {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [vizStates, setVizStates] = useState({});
   const [waveStates, setWaveStates] = useState({});
@@ -96,7 +96,7 @@ export const MainContentWindow = ({ openFiles, activeFile, activeLine, fileConte
           activeFile.startsWith('simulation-runner:') ? (
             <SimulationRunner sessions={sessions} sessionId={sessionId} onToast={onToast} forceCollapseBoth={forceCollapseBoth} forceExpandBoth={forceExpandBoth} />
           ) : activeFile.startsWith('logs-viewer:') ? (
-            <LogsViewer session={activeFile.split(':')[1]} onFileClick={onFileClick} />
+            <LogsViewer session={activeFile.split(':')[1]} onFileClick={onFileClick} logsUpdate={logsUpdate} />
           ) : (
             <CodeEditor
               filePath={activeFile}
@@ -110,6 +110,7 @@ export const MainContentWindow = ({ openFiles, activeFile, activeLine, fileConte
                 getEditorValueRef.current = getter;
                 if (editorGetterRef) editorGetterRef.current = getter;
               }}
+              editorLineGetterRef={editorLineGetterRef}
             />
           )
         ) : null}

@@ -44,6 +44,39 @@ class FileChangeHandler(FileSystemEventHandler):
             return False
 
 
+    def _extract_log_run_folder(self, filepath):
+        """Return (username, rel_posix_path) for a direct run folder under logs/<user>/<session>/."""
+        try:
+            rel = os.path.relpath(filepath, self._project_root)
+            parts = rel.split(os.sep)
+            if len(parts) == 4 and parts[0] == "logs":
+                username, session_name, entry = parts[1], parts[2], parts[3]
+                if session_name in {"booksim", ".tmp", "skills", "memory"}:
+                    return None, None
+                if entry in {"configs", ".tmp", "booksim"} or entry.startswith("."):
+                    return None, None
+                return username, "/".join(parts)
+        except ValueError:
+            pass
+        return None, None
+
+    def _notify_logs_changed(self, *paths):
+        notified: set[tuple[str, str]] = set()
+        for path in paths:
+            if not path:
+                continue
+            username, rel_path = self._extract_log_run_folder(path)
+            if not username or not rel_path:
+                continue
+            key = (username, rel_path)
+            if key in notified:
+                continue
+            notified.add(key)
+            asyncio.run_coroutine_threadsafe(
+                self.manager.send_to_user(username, {"type": "logs-changed", "path": rel_path}),
+                self.loop,
+            )
+
     def _notify(self, event):
         if not event.is_directory:
             booksim_user = extract_booksim_source_user(event.src_path)
@@ -111,6 +144,17 @@ class FileChangeHandler(FileSystemEventHandler):
         self._notify(event)
 
     def on_created(self, event):
-        self._notify(event)
+        if event.is_directory:
+            self._notify_logs_changed(event.src_path)
+        else:
+            self._notify(event)
+
+    def on_deleted(self, event):
+        if event.is_directory:
+            self._notify_logs_changed(event.src_path)
+
+    def on_moved(self, event):
+        if event.is_directory:
+            self._notify_logs_changed(event.src_path, getattr(event, "dest_path", None))
 
 

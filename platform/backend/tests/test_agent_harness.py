@@ -1136,37 +1136,45 @@ def test_build_messages_immutable_tool_history(test_db):
 
     h = AgentHarness()
     msgs = h._build_messages(test_db, sid, "SYS", "Compare runs")
-    asst_msgs = [m["content"] for m in msgs if m["role"] == "assistant"]
-    assert len(asst_msgs) == 3
 
-    older, mid, latest = asst_msgs
+    # Never inject synthetic '[Previous turn actions ...]' text into assistant prose
+    assert all("Previous turn actions" not in (m.get("content") or "") for m in msgs)
+
+    # Past tool calls are reconstructed as structured assistant(tool_calls) + tool messages
+    tool_call_msgs = [m for m in msgs if m["role"] == "assistant" and m.get("tool_calls")]
+    assert len(tool_call_msgs) == 3
+    tool_by_id = {m["tool_call_id"]: m["content"] for m in msgs if m["role"] == "tool"}
+
+    # Clean final assistant replies stay free of tool digests
+    plain_asst = [m["content"] for m in msgs if m["role"] == "assistant" and not m.get("tool_calls")]
+    assert plain_asst == ["Old sim finished.", "New sim finished.", "Build checked."]
+
     # Older and newer run_simulation digests carry the same canonical fields and metrics
-    for block in (older, mid):
-        assert "config_file=configs/mesh.cfg" in block
-        assert "packet_latency_avg=24.3" in block
-        assert "accepted_packet_rate=0.34" in block
-        assert "injected_packet_rate=0.35" in block
-        assert "hops_avg=5.3" in block
-        assert "total_cycles=10000" in block
-        sim_line = next(line for line in block.splitlines() if "run_simulation(" in line)
-        digest_part = sim_line.split(" -> ", 1)[1]
-        assert len(digest_part) <= TOOL_HISTORY_RESULT_CHARS
+    for tc_id in ("t1", "t6"):
+        digest = tool_by_id[tc_id]
+        assert "config_file=configs/mesh.cfg" in digest
+        assert "packet_latency_avg=24.3" in digest
+        assert "accepted_packet_rate=0.34" in digest
+        assert "injected_packet_rate=0.35" in digest
+        assert "hops_avg=5.3" in digest
+        assert "total_cycles=10000" in digest
+        assert len(digest) <= TOOL_HISTORY_RESULT_CHARS
 
     # Identical tool call produces byte-identical digest regardless of turn age
-    older_exec_line = next(line for line in older.splitlines() if "exec_cmd(" in line)
-    latest_exec_line = next(line for line in latest.splitlines() if "exec_cmd(" in line)
-    assert older_exec_line == latest_exec_line
+    assert tool_by_id["t2"] == tool_by_id["t7"]
 
-    # Bulky args and read_file body omitted
-    assert "SECRET_FILE_CONTENT_XYZ" not in mid
-    assert "OLD_SNIPPET" not in mid
-    assert "NEW_SNIPPET" not in mid
-    assert "RAW_BODY_SHOULD_NOT_APPEAR" not in mid
-    assert "412 bytes" in mid
+    # Bulky args stripped from reconstructed tool_calls, and read_file body omitted
+    mid_calls = {tc["id"]: tc["function"] for tc in tool_call_msgs[1]["tool_calls"]}
+    assert "SECRET_FILE_CONTENT_XYZ" not in mid_calls["t3"]["arguments"]
+    assert "OLD_SNIPPET" not in mid_calls["t4"]["arguments"]
+    assert "NEW_SNIPPET" not in mid_calls["t4"]["arguments"]
+    assert "RAW_BODY_SHOULD_NOT_APPEAR" not in tool_by_id["t5"]
+    assert "412 bytes" in tool_by_id["t3"]
 
     # Malformed tool row skipped, error + log_snippet preserved
-    assert "BookSim failed with exit code 1." in latest
-    assert "FATAL syntax error line 42" in latest
+    assert len(tool_call_msgs[2]["tool_calls"]) == 2
+    assert "BookSim failed with exit code 1." in tool_by_id["t8"]
+    assert "FATAL syntax error line 42" in tool_by_id["t8"]
 
     # Backwards-compatible recent kwarg is accepted and ignored
     raw_row = json.dumps(_tool_row("tb", "exec_cmd", {"command": "make"}, json.dumps({"stdout": "Z " * 300})))
@@ -1193,13 +1201,15 @@ def test_build_messages_flushes_orphan_tools_and_respects_budget(test_db, monkey
 
     h = AgentHarness()
     msgs = h._build_messages(test_db, sid, "SYS", "Final question")
-    # Roles strictly alternate user/assistant after system
+    # Structured tool_calls + tool messages stay paired before the next user turn
     roles = [m["role"] for m in msgs]
-    assert roles == ["system", "user", "assistant", "user", "assistant", "user"]
-    # Orphan tools attached to turn 1's flushed assistant message, NOT turn 2
-    assert "edit_file" in msgs[2]["content"]
-    assert "interrupted" in msgs[2]["content"]
-    assert "edit_file" not in msgs[4]["content"]
+    assert roles == ["system", "user", "assistant", "tool", "tool", "user", "assistant", "user"]
+    # Orphan tools attached to turn 1's tool block, NOT turn 2
+    assert [tc["function"]["name"] for tc in msgs[2]["tool_calls"]] == ["edit_file", "exec_cmd"]
+    assert msgs[3]["tool_call_id"] == "o1"
+    assert msgs[4]["tool_call_id"] == "o2"
+    assert msgs[4]["content"] == "interrupted"
+    assert msgs[6]["content"] == "Retried cleanly."
 
     # Budget trimming still enforces oldest-turn dropping and user-first alternation
     monkeypatch.setattr(harness_mod, "MAX_HISTORY_CHARS", 100)
@@ -2506,6 +2516,147 @@ async def test_llm_step_trace_telemetry_and_full_prompt_flag(test_db, tmp_path, 
         if line.strip() and json.loads(line).get("event") == "llm_step"
     ]
     assert all("input_messages" in s for s in full_steps)
+
+
+def test_ui_context_formatting_and_sanitization(tmp_path, monkeypatch):
+    h = AgentHarness()
+    monkeypatch.setattr(h, "_project_root", str(tmp_path))
+
+    # Empty or invalid payload omits section
+    note_empty = h._build_session_context_note("alice", "Study", None)
+    assert "## UI Context" not in note_empty
+    note_bad = h._build_session_context_note("alice", "Study", "not-a-dict")  # type: ignore[arg-type]
+    assert "## UI Context" not in note_bad
+
+    # File active tab with line, unsaved changes, virtual tabs, path stripping, and newline sanitization
+    note = h._build_session_context_note(
+        "alice",
+        "Study",
+        {
+            "active_file": "logs/alice/Study/configs/mesh4x4.cfg",
+            "active_line": 12,
+            "open_files": [
+                "logs/alice/Study/configs/mesh4x4.cfg",  # duplicate of active
+                "logs/alice/booksim/src/routers/iq_router.cpp",
+                "waveform:logs/alice/Study/run_01_mesh/booksim.vcd.gz",
+                "logs/alice/Study/run_01_mesh/booksim.vcd.gz",
+                "logs-viewer:Study",
+                "simulation-runner:",
+                "docs/booksim_manual.md",
+            ],
+            "dirty_files": [
+                "logs/alice/Study/configs/mesh4x4.cfg",
+                "logs/alice/booksim/src/routers/iq_router.cpp",
+            ],
+            "git_branch": "exp\nfeature-vc",
+        },
+    )
+    assert "## UI Context" in note
+    assert "- Active tab: configs/mesh4x4.cfg (line 12, unsaved changes)" in note
+    assert (
+        "- Other open tabs: booksim/src/routers/iq_router.cpp (unsaved), "
+        "Waveform View (run_01_mesh/booksim.vcd.gz), "
+        "Simulation Replay (run_01_mesh/booksim.vcd.gz), "
+        "Logs, Simulation Runner, Docs (booksim_manual.md)"
+    ) in note
+    assert "- BookSim branch: exp feature-vc" in note
+    assert "logs/alice/" not in note
+
+    # Virtual tab ignores active_line; bool line ignored
+    v_note = h._build_session_context_note(
+        "alice",
+        "Study",
+        {
+            "active_file": "simulation-runner:",
+            "active_line": 7,
+        },
+    )
+    assert "- Active tab: Simulation Runner" in v_note
+    assert "line 7" not in v_note
+
+
+@pytest.mark.asyncio
+async def test_ui_context_injected_only_into_latest_llm_user_message(test_db, tmp_path, monkeypatch):
+    user_id = test_db.add_user("ui_user", "pw")
+    sid = "sess-ui"
+    test_db.create_session(sid, user_id, title="UIStudy")
+    manager = _DummyManager(test_db, client_id=f"ui_user:{sid}")
+    busy = set()
+    captured = {}
+
+    async def fake_stream(messages, tools, model, thinking_level):
+        captured["messages"] = list(messages)
+        yield {"type": "text_delta", "delta": "Looks good."}
+        yield {"type": "finish", "finish_reason": "stop"}
+
+    h = AgentHarness(stream_fn=fake_stream)
+    monkeypatch.setattr(h, "_project_root", str(tmp_path))
+    monkeypatch.setattr("agent_harness.harness.init_user_booksim", lambda u: "")
+    monkeypatch.setattr("agent_harness.harness.checkpoint_commit", lambda *a, **kw: {})
+
+    task = await h.start_run(
+        message="Check this config",
+        session_id=sid,
+        username="ui_user",
+        manager=manager,
+        chat_db=test_db,
+        busy_sessions=busy,
+        persist_user_message=True,
+        ui_context={
+            "active_file": "logs/ui_user/UIStudy/configs/torus.cfg",
+            "dirty_files": ["logs/ui_user/UIStudy/configs/torus.cfg"],
+            "git_branch": "main",
+        },
+    )
+    await task
+
+    assert "## UI Context" not in captured["messages"][0]["content"]
+    assert "configs/torus.cfg (unsaved changes)" in captured["messages"][-1]["content"]
+    assert "BookSim branch: main" in captured["messages"][-1]["content"]
+    # Persisted chat history stays clean
+    user_rows = [m["message"] for m in test_db.get_history(sid) if m["sender"] == "user"]
+    assert user_rows == ["Check this config"]
+
+
+def test_ws_routes_forwards_ui_context_for_chat_and_internal_command(client, auth_headers):
+    from main import app
+
+    create_resp = client.post("/sessions", json={"title": "WsUiCtx"}, headers=auth_headers)
+    assert create_resp.status_code == 200
+    session_id = create_resp.json()["id"]
+    token = auth_headers["Authorization"].split(" ")[1]
+
+    calls = []
+    orig_start_run = app.state.agent_harness.start_run
+
+    async def _recording_start_run(**kwargs):
+        calls.append(kwargs)
+
+    app.state.agent_harness.start_run = _recording_start_run
+    try:
+        with client.websocket_connect(f"/ws/{session_id}?token={token}") as ws:
+            _ = json.loads(ws.receive_text())  # run_state
+            ctx = {"active_file": "logs/u/WsUiCtx/configs/a.cfg", "open_files": []}
+            ws.send_text(json.dumps({"type": "chat", "text": "hello", "ui_context": ctx}))
+            ws.send_text(json.dumps({"type": "internal-command", "text": "run", "ui_context": ctx}))
+            ws.send_text("plain")
+            # Send a ping/pong as a sync barrier so all prior frames are processed
+            ws.send_text(json.dumps({"type": "ping"}))
+            assert json.loads(ws.receive_text()) == {"type": "pong"}
+    finally:
+        app.state.agent_harness.start_run = orig_start_run
+
+    assert len(calls) == 3
+    assert calls[0]["message"] == "hello"
+    assert calls[0]["persist_user_message"] is True
+    assert calls[0]["ui_context"] == {"active_file": "logs/u/WsUiCtx/configs/a.cfg", "open_files": []}
+    assert calls[1]["message"] == "run"
+    assert calls[1]["persist_user_message"] is False
+    assert calls[1]["ui_context"] == {"active_file": "logs/u/WsUiCtx/configs/a.cfg", "open_files": []}
+    assert calls[2]["message"] == "plain"
+    assert calls[2]["persist_user_message"] is True
+    assert calls[2]["ui_context"] is None
+
 
 
 

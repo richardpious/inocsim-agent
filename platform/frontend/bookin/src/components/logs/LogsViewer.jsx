@@ -1,8 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Folder, FolderOpen, FileText, Activity, Clock, BarChart2, Network, ExternalLink, ChevronDown, ChevronRight, MoreVertical, Edit2, Trash2, Check, X } from 'lucide-react';
 import { fetchFiles, fetchRunStats, deleteItem, renameItem } from '../../utils/fileUtils';
 
-export const LogsViewer = ({ session, onFileClick }) => {
+export const LogsViewer = ({ session, onFileClick, logsUpdate }) => {
   const [folders, setFolders] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -23,32 +23,89 @@ export const LogsViewer = ({ session, onFileClick }) => {
   const [deletingFolder, setDeletingFolder] = useState(null);
 
   const basePath = `logs/${session}`;
+  const openFoldersRef = useRef(openFolders);
+  const refreshTimerRef = useRef(null);
+  const pendingRunPathsRef = useRef(new Set());
+  const lastRevisionRef = useRef(logsUpdate?.revision || 0);
 
   useEffect(() => {
-    const loadFolders = async () => {
+    openFoldersRef.current = openFolders;
+  }, [openFolders]);
+
+  const loadFolders = useCallback(async ({ silent = false } = {}) => {
+    if (!silent) {
       setLoading(true);
-      try {
-        const items = await fetchFiles(basePath);
-        // We only care about directories (run folders) at the top level
-        // Sort by modification time, newest first
-        const dirs = items.filter(item => item.isDir);
-        dirs.sort((a, b) => {
-          const timeA = a.modifiedAt ? new Date(a.modifiedAt).getTime() : 0;
-          const timeB = b.modifiedAt ? new Date(b.modifiedAt).getTime() : 0;
-          return timeB - timeA;
-        });
-        setFolders(dirs);
-      } catch (err) {
+    }
+    try {
+      const items = await fetchFiles(basePath);
+      // We only care about directories (run folders) at the top level
+      // Sort by modification time, newest first
+      const dirs = items.filter(item => item.isDir);
+      dirs.sort((a, b) => {
+        const timeA = a.modifiedAt ? new Date(a.modifiedAt).getTime() : 0;
+        const timeB = b.modifiedAt ? new Date(b.modifiedAt).getTime() : 0;
+        return timeB - timeA;
+      });
+      setFolders(dirs);
+      setError(null);
+    } catch (err) {
+      if (!silent) {
         setError(err.message);
-      } finally {
+      }
+    } finally {
+      if (!silent) {
         setLoading(false);
       }
-    };
-
-    if (session) {
-      loadFolders();
     }
-  }, [basePath, session]);
+  }, [basePath]);
+
+  useEffect(() => {
+    pendingRunPathsRef.current.clear();
+    if (session) {
+      loadFolders({ silent: false });
+    }
+  }, [session, loadFolders]);
+
+  useEffect(() => {
+    const revision = logsUpdate?.revision || 0;
+    if (!session || revision === 0 || revision === lastRevisionRef.current) {
+      return;
+    }
+    lastRevisionRef.current = revision;
+
+    const rawPath = (logsUpdate.path || '').replace(/\\/g, '/');
+    const marker = `${basePath}/`;
+    const idx = rawPath.indexOf(marker);
+    if (rawPath && idx === -1 && rawPath !== basePath) {
+      return;
+    }
+    if (idx !== -1) {
+      const runName = rawPath.slice(idx + marker.length).split('/')[0];
+      if (runName && runName !== 'configs' && !runName.startsWith('.')) {
+        pendingRunPathsRef.current.add(`${basePath}/${runName}`);
+      }
+    }
+
+    clearTimeout(refreshTimerRef.current);
+    refreshTimerRef.current = setTimeout(() => {
+      const runPaths = Array.from(pendingRunPathsRef.current);
+      pendingRunPathsRef.current.clear();
+      loadFolders({ silent: true });
+      runPaths.forEach((folderPath) => {
+        if (!openFoldersRef.current[folderPath]) return;
+        fetchFiles(folderPath)
+          .then(items => setFolderContents(prev => ({ ...prev, [folderPath]: items })))
+          .catch(err => console.error("Failed to refresh folder contents", err));
+        fetchRunStats(folderPath)
+          .then(res => setFolderStats(prev => ({ ...prev, [folderPath]: res })))
+          .catch(err => console.error("Failed to refresh run stats", err));
+      });
+    }, 250);
+  }, [logsUpdate, session, basePath, loadFolders]);
+
+  useEffect(() => {
+    return () => clearTimeout(refreshTimerRef.current);
+  }, []);
 
   // Close context menu when clicking outside
   useEffect(() => {

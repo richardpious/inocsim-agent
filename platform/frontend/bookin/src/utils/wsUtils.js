@@ -11,7 +11,7 @@ function normalizeToolCallId(rawId) {
   return val.replace(/^(tool|command|patch):/, '');
 }
 
-export const setupWebSocket = (client_id, token, setMessages, setIsLoading, onFilePreview, onFileSilentUpdate, onGitStatusChanged) => {
+export const setupWebSocket = (client_id, token, setMessages, setIsLoading, onFilePreview, onFileSilentUpdate, onGitStatusChanged, onLogsChanged) => {
   const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const url = `${wsProtocol}//${window.location.host}/ws/${client_id}${token ? `?token=${token}` : ''}`;
   const ws = new WebSocket(url);
@@ -130,9 +130,16 @@ export const setupWebSocket = (client_id, token, setMessages, setIsLoading, onFi
       setIsLoading(false);
       return;
     }
+    if (data.type === 'logs-changed') {
+      if (onLogsChanged) onLogsChanged(data.path);
+      return;
+    }
     if (data.type === 'simulation-completed' || data.type === 'file-changed') {
       const fullPath = data.path;
       onFileSilentUpdate(fullPath);
+      if (data.type === 'simulation-completed' && onLogsChanged) {
+        onLogsChanged(fullPath);
+      }
     } else if (data.type === 'git-status-changed') {
       if (onGitStatusChanged) onGitStatusChanged(data.status);
     } else if (data.type === 'file-preview') {
@@ -254,6 +261,7 @@ export const setupWebSocket = (client_id, token, setMessages, setIsLoading, onFi
           type: 'error' 
         } 
       }));
+      if (onLogsChanged) onLogsChanged(data.path);
       setIsLoading(false);
     } else if (data.type === 'user-message') {
       setMessages((prev) => [...prev, { id: Date.now(), sender: 'user', text: data.message }]);
