@@ -20,6 +20,7 @@ from models.booksim_git import (
     notify_git_status,
     suppress_watcher,
 )
+from models.config_validator import validate_booksim_config_file
 from models.search_engine import SearchEngine
 from paths import get_project_root
 
@@ -863,18 +864,163 @@ async def _tool_file_open(args: dict, ctx: ToolContext) -> str:
     return json.dumps({"action": "preview_requested", "filepath": host_filepath})
 
 
+def _list_session_run_folders(session_dir: str) -> list[str]:
+    if not os.path.isdir(session_dir):
+        return []
+    try:
+        return sorted(
+            name for name in os.listdir(session_dir)
+            if os.path.isdir(os.path.join(session_dir, name))
+            and name not in {"configs", ".tmp", "booksim"}
+            and not name.startswith(".")
+        )
+    except OSError:
+        return []
+
+
+async def _tool_open_logs(args: dict, ctx: ToolContext) -> str:
+    raw_folder = str(args.get("run_folder") or "").strip()
+    safe_folder: str | None = None
+    if raw_folder:
+        if "/" in raw_folder or "\\" in raw_folder or ".." in Path(raw_folder).parts:
+            return json.dumps({
+                "success": False,
+                "error": f"Invalid run_folder name: '{raw_folder}'. Pass the folder name only (e.g. 'run_01_mesh').",
+            })
+        target = os.path.join(ctx.session_dir, raw_folder)
+        if not _is_within(target, ctx.session_dir) or not os.path.isdir(target):
+            return json.dumps({
+                "success": False,
+                "error": f"Run folder '{raw_folder}' not found in the current session.",
+                "available_runs": _list_session_run_folders(ctx.session_dir),
+            })
+        safe_folder = raw_folder
+
+    tab = f"logs-viewer:{ctx.username}/{ctx.session_title}"
+    if ctx.manager:
+        await ctx.manager.send_personal_message(
+            {"type": "open-logs", "tab": tab, "run_folder": safe_folder},
+            ctx.compound_key,
+        )
+    return json.dumps({"success": True, "action": "logs_opened", "run_folder": safe_folder})
+
+
+def _parse_optional_nonneg_int(args: dict, key: str) -> tuple[int | None, str | None]:
+    raw = args.get(key)
+    if raw is None or raw == "":
+        return None, None
+    if isinstance(raw, bool):
+        return None, f"Parameter '{key}' must be a non-negative integer."
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None, f"Parameter '{key}' must be a non-negative integer."
+    if val < 0:
+        return None, f"Parameter '{key}' must be >= 0."
+    return val, None
+
+
+async def _tool_open_trace_view(args: dict, ctx: ToolContext) -> str:
+    raw_target = str(args.get("run_folder") or args.get("path") or "").strip()
+    view = str(args.get("view") or "").strip().lower()
+    if view not in {"replay", "waveform"}:
+        return json.dumps({
+            "success": False,
+            "error": "Parameter 'view' must be either 'replay' (Network Visualizer) or 'waveform' (Waveform View).",
+        })
+    if not raw_target:
+        return json.dumps({
+            "success": False,
+            "error": "Missing required parameter: run_folder (e.g. 'run_01_mesh' or a .vcd/.vcd.gz path).",
+        })
+
+    cycle, err = _parse_optional_nonneg_int(args, "cycle")
+    if err:
+        return json.dumps({"success": False, "error": err})
+    router, err = _parse_optional_nonneg_int(args, "router")
+    if err:
+        return json.dumps({"success": False, "error": err})
+    flit, err = _parse_optional_nonneg_int(args, "flit")
+    if err:
+        return json.dumps({"success": False, "error": err})
+
+    abs_vcd = _resolve_vcd_path(raw_target, ctx)
+    if not abs_vcd:
+        return json.dumps({
+            "success": False,
+            "error": f"No VCD trace (.vcd/.vcd.gz) found for '{raw_target}'.",
+            "available_runs": _list_session_run_folders(ctx.session_dir),
+        })
+
+    rel_vcd = os.path.relpath(abs_vcd, ctx.project_root).replace(os.sep, "/")
+    tab_path = f"waveform:{rel_vcd}" if view == "waveform" else rel_vcd
+    has_nav = any(v is not None for v in (cycle, router, flit))
+    if ctx.manager:
+        await ctx.manager.send_personal_message(
+            {"type": "file-preview", "data": tab_path},
+            ctx.compound_key,
+        )
+        if has_nav:
+            await ctx.manager.send_personal_message(
+                {
+                    "type": "trace-navigate",
+                    "tab": tab_path,
+                    "filepath": rel_vcd,
+                    "view": view,
+                    "cycle": cycle,
+                    "router": router,
+                    "flit": flit,
+                },
+                ctx.compound_key,
+            )
+    payload: dict[str, Any] = {
+        "success": True,
+        "action": "trace_view_opened",
+        "view": view,
+        "filepath": rel_vcd,
+    }
+    if cycle is not None:
+        payload["cycle"] = cycle
+    if router is not None:
+        payload["router"] = router
+    if flit is not None:
+        payload["flit"] = flit
+    return json.dumps(payload)
+
+
 async def _tool_run_simulation(args: dict, ctx: ToolContext) -> str:
     raw_config = str(args.get("config_filepath", "")).strip()
     run_descriptor = _sanitize_run_descriptor(str(args.get("run_descriptor", "run")))
     if not raw_config:
         return json.dumps({"success": False, "error": "Missing required parameter: config_filepath"})
 
-    def _stage_run() -> tuple[str | None, str | None, str | None, str | None]:
+    def _locate_and_validate() -> tuple[str | None, dict[str, Any] | None]:
         os.makedirs(ctx.session_dir, exist_ok=True)
-        source_cfg = _resolve_config_for_sim(raw_config, ctx)
-        if not source_cfg:
-            return None, None, None, None
+        src = _resolve_config_for_sim(raw_config, ctx)
+        if not src:
+            return None, None
+        val = validate_booksim_config_file(
+            src,
+            username=ctx.username,
+            session_name=ctx.session_title,
+            project_root=ctx.project_root,
+        )
+        return src, val
 
+    source_cfg, validation = await asyncio.to_thread(_locate_and_validate)
+    if not source_cfg:
+        return json.dumps({
+            "success": False,
+            "error": f"Config file not found for '{raw_config}'. Create it under configs/<name>.cfg first.",
+        })
+    if validation and not validation["valid"]:
+        return json.dumps({
+            "success": False,
+            "error": f"Config validation failed for '{raw_config}'. Fix the errors below before running.",
+            "validation": validation,
+        }, indent=2)
+
+    def _stage_run() -> tuple[str, str, str]:
         max_num = 0
         existing_folder = None
         for entry in os.listdir(ctx.session_dir):
@@ -893,14 +1039,9 @@ async def _tool_run_simulation(args: dict, ctx: ToolContext) -> str:
         t_cfg = os.path.join(r_dir, "config.cfg")
         shutil.copy2(source_cfg, t_cfg)
         _stage_auxiliary_network_file(t_cfg, source_cfg, r_dir, ctx)
-        return source_cfg, folder, r_dir, t_cfg
+        return folder, r_dir, t_cfg
 
-    source_cfg, run_folder, run_dir, target_cfg = await asyncio.to_thread(_stage_run)
-    if not source_cfg or not run_folder or not run_dir or not target_cfg:
-        return json.dumps({
-            "success": False,
-            "error": f"Config file not found for '{raw_config}'. Create it under configs/<name>.cfg first.",
-        })
+    run_folder, run_dir, target_cfg = await asyncio.to_thread(_stage_run)
 
     # Checkpoint any BookSim C++ edits & record git_info.json
     if os.path.isdir(os.path.join(ctx.user_booksim_dir, ".git")):
@@ -1054,7 +1195,7 @@ async def _tool_run_simulation(args: dict, ctx: ToolContext) -> str:
         )
 
     metrics = _parse_booksim_metrics(log_content)
-    return json.dumps({
+    result_payload: dict[str, Any] = {
         "success": True,
         "run_folder": run_folder,
         "run_directory": rel_run_dir,
@@ -1062,7 +1203,30 @@ async def _tool_run_simulation(args: dict, ctx: ToolContext) -> str:
         "log_file": rel_log,
         "vcd_file": os.path.relpath(vcd_file, ctx.project_root) if vcd_file else None,
         "metrics": metrics,
-    }, indent=2)
+    }
+    if validation and validation.get("warnings"):
+        result_payload["warnings"] = validation["warnings"]
+    return json.dumps(result_payload, indent=2)
+
+
+async def _tool_validate_config(args: dict, ctx: ToolContext) -> str:
+    raw_config = str(args.get("config_filepath", "")).strip()
+    if not raw_config:
+        return json.dumps({"valid": False, "error": "Missing required parameter: config_filepath"})
+    source_cfg = _resolve_config_for_sim(raw_config, ctx)
+    if not source_cfg:
+        return json.dumps({"valid": False, "error": f"Config file not found for '{raw_config}'."})
+    result = await asyncio.to_thread(
+        validate_booksim_config_file,
+        source_cfg,
+        username=ctx.username,
+        session_name=ctx.session_title,
+        project_root=ctx.project_root,
+    )
+    return json.dumps(
+        {"config_file": os.path.relpath(source_cfg, ctx.project_root), **result},
+        indent=2,
+    )
 
 
 async def _tool_vcd_summary(args: dict, ctx: ToolContext) -> str:
@@ -1379,6 +1543,60 @@ TOOL_SPECS: list[tuple[dict, Any]] = [
             },
         },
         _tool_file_open,
+    ),
+    (
+        {
+            "type": "function",
+            "function": {
+                "name": "open_logs",
+                "description": "Opens the Logs viewer tab in the UI and optionally expands and scrolls to a specific simulation run folder to display its results and stats.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "run_folder": {"type": "string", "description": "Optional run folder name in the current session (e.g. 'run_01_mesh4x4')."},
+                    },
+                },
+            },
+        },
+        _tool_open_logs,
+    ),
+    (
+        {
+            "type": "function",
+            "function": {
+                "name": "open_trace_view",
+                "description": "Opens either the Network Visualizer ('replay') or Waveform View ('waveform') tab for a simulation run containing a .vcd/.vcd.gz trace, optionally seeking to a cycle and selecting a router or flit.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "run_folder": {"type": "string", "description": "Run folder name (e.g. 'run_01_mesh4x4') or path to a .vcd/.vcd.gz file."},
+                        "view": {"type": "string", "enum": ["replay", "waveform"], "description": "'replay' for Simulation Replay / Network Visualizer, or 'waveform' for Waveform View."},
+                        "cycle": {"type": "integer", "description": "Optional cycle/tick to seek to."},
+                        "router": {"type": "integer", "description": "Optional router ID to select and focus (replay view)."},
+                        "flit": {"type": "integer", "description": "Optional flit ID to highlight and trace (replay view)."},
+                    },
+                    "required": ["run_folder", "view"],
+                },
+            },
+        },
+        _tool_open_trace_view,
+    ),
+    (
+        {
+            "type": "function",
+            "function": {
+                "name": "validate_config",
+                "description": "Validates a BookSim .cfg file for syntax, unknown parameters, type mismatches, and topology/routing constraints without running a simulation.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "config_filepath": {"type": "string", "description": "Path to .cfg file (e.g. 'configs/mesh4x4.cfg')."},
+                    },
+                    "required": ["config_filepath"],
+                },
+            },
+        },
+        _tool_validate_config,
     ),
     (
         {

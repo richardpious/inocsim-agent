@@ -11,7 +11,7 @@ function normalizeToolCallId(rawId) {
   return val.replace(/^(tool|command|patch):/, '');
 }
 
-export const setupWebSocket = (client_id, token, setMessages, setIsLoading, onFilePreview, onFileSilentUpdate, onGitStatusChanged, onLogsChanged) => {
+export const setupWebSocket = (client_id, token, setMessages, setIsLoading, onFilePreview, onFileSilentUpdate, onGitStatusChanged, onLogsChanged, onOpenLogs, onTraceNavigate) => {
   const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const url = `${wsProtocol}//${window.location.host}/ws/${client_id}${token ? `?token=${token}` : ''}`;
   const ws = new WebSocket(url);
@@ -128,6 +128,14 @@ export const setupWebSocket = (client_id, token, setMessages, setIsLoading, onFi
     if (data.type === 'command' && data.action === 'reset') {
       setMessages([]); // Assuming you want to clear the chat UI
       setIsLoading(false);
+      return;
+    }
+    if (data.type === 'trace-navigate') {
+      if (onTraceNavigate) onTraceNavigate(data);
+      return;
+    }
+    if (data.type === 'open-logs') {
+      if (onOpenLogs) onOpenLogs(data);
       return;
     }
     if (data.type === 'logs-changed') {

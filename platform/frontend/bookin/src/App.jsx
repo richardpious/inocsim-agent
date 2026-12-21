@@ -61,6 +61,8 @@ function App() {
   const [gitStatus, setGitStatus] = useState(null);
   const [gitRevision, setGitRevision] = useState(0);
   const [logsUpdate, setLogsUpdate] = useState({ revision: 0, path: '' });
+  const [logsExpandRequest, setLogsExpandRequest] = useState(null);
+  const [traceNavRequest, setTraceNavRequest] = useState(null);
   const editorGetterRef = useRef(null);
   const editorLineGetterRef = useRef(null);
 
@@ -73,7 +75,7 @@ function App() {
   }, []);
 
   const { leftWidth, rightWidth, isResizingLeft, isResizingRight, startResizing, leftCollapsed, rightCollapsed, toggleLeftCollapsed, collapseLeft, toggleRightCollapsed, forceCollapseBoth, forceExpandBoth } = useResizer();
-  const { openFiles, activeFile, fileContents, dirtyFiles, hasUnreadLogs, clearUnreadLogs, handleFileClick, handleOpenFilePreview, handleSilentFileUpdate, handleCloseFile, handleUpdateFileContent, handleEditContent, reloadBooksimOpenFiles, setActiveFile, clearFilesState } = useFileManagement();
+  const { openFiles, activeFile, fileContents, dirtyFiles, hasUnreadLogs, clearUnreadLogs, handleFileClick, handleOpenFilePreview, openLogsTab, handleSilentFileUpdate, handleCloseFile, handleUpdateFileContent, handleEditContent, reloadBooksimOpenFiles, setActiveFile, clearFilesState } = useFileManagement();
 
   const prevOpenFilesRef = useRef(openFiles);
   useEffect(() => {
@@ -241,6 +243,23 @@ function App() {
     }));
   }, []);
 
+  const handleOpenLogs = useCallback((payload) => {
+    const tab = payload?.tab;
+    if (tab) {
+      openLogsTab(tab);
+    }
+    const folderName = payload?.run_folder;
+    if (folderName) {
+      setLogsExpandRequest({ folderName, nonce: Date.now() + Math.random() });
+    }
+  }, [openLogsTab]);
+
+  const handleTraceNavigate = useCallback((payload) => {
+    if (!payload?.tab) return;
+    handleOpenFilePreview(payload.tab);
+    setTraceNavRequest({ ...payload, nonce: Date.now() + Math.random() });
+  }, [handleOpenFilePreview]);
+
   const { messages, isLoading, isConnecting, handleSend, handleAbort, setMessages, messagesEndRef } = useChatManagement(
     sessionId,
     handleOpenFilePreview,
@@ -248,7 +267,9 @@ function App() {
     token,
     handleGitStatusChanged,
     getUiContext,
-    handleLogsChanged
+    handleLogsChanged,
+    handleOpenLogs,
+    handleTraceNavigate
   );
 
   const { handleModelChange, handleThinkingLevelChange } = useAgentSettings(token, username, sessionId);
@@ -351,6 +372,8 @@ function App() {
           editorGetterRef={editorGetterRef}
           editorLineGetterRef={editorLineGetterRef}
           logsUpdate={logsUpdate}
+          logsExpandRequest={logsExpandRequest}
+          traceNavRequest={traceNavRequest}
           onAddMessage={(msg) => {
             // Update sender to 'agent' to match CSS and DB conventions
             setMessages((prev) => [...prev, { id: Date.now(), sender: 'agent', text: msg, isStatus: true, isComplete: true }]);

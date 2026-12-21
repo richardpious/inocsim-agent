@@ -69,7 +69,7 @@ const getRouterCoords = (routerId, k, width, height, margin = 60) => {
 
 const PAGE_SIZE = 100; // Cycles per API request page
 
-export const NetworkVisualizer = ({ filePath, leftCollapsed, onToggleLeftSidebar, initialState, onStateChange }) => {
+export const NetworkVisualizer = ({ filePath, leftCollapsed, onToggleLeftSidebar, initialState, onStateChange, navRequest }) => {
   const [meta, setMeta] = useState(null);
   const [anynetLayout, setAnynetLayout] = useState(initialState?.anynetLayout ?? null);
   const [loading, setLoading] = useState(true);
@@ -576,6 +576,8 @@ export const NetworkVisualizer = ({ filePath, leftCollapsed, onToggleLeftSidebar
     setSelectedFlit(null);
   }, []);
 
+  const handledNavNonceRef = useRef(null);
+
   const handleFlitSearch = useCallback(async (e) => {
     e?.preventDefault();
     const raw = searchQuery.trim();
@@ -626,6 +628,73 @@ export const NetworkVisualizer = ({ filePath, leftCollapsed, onToggleLeftSidebar
       setSearchLoading(false);
     }
   }, [searchQuery, searchMode, filePath, seekAndFocusHop]);
+
+  useEffect(() => {
+    if (!navRequest?.nonce || !meta || loading) return;
+    if (handledNavNonceRef.current === navRequest.nonce) return;
+    handledNavNonceRef.current = navRequest.nonce;
+
+    setIsPlaying(false);
+    const hasCycle = navRequest.cycle !== null && navRequest.cycle !== undefined;
+    const hasRouter =
+      navRequest.router !== null &&
+      navRequest.router !== undefined &&
+      navRequest.router >= 0 &&
+      navRequest.router < routerCount;
+
+    if (hasCycle) {
+      let targetTick = Number(navRequest.cycle);
+      if (meta.timeline?.ticks) {
+        const str = String(navRequest.cycle).trim();
+        const match = meta.timeline.ticks.find(t => String(t.baseCycle) === str || t.display === str);
+        if (match) targetTick = match.tick;
+      }
+      if (!Number.isNaN(targetTick)) {
+        const clamped = Math.max(meta.timeline.startCycle, Math.min(meta.timeline.endCycle, targetTick));
+        seekAndFocusHop(clamped, hasRouter ? navRequest.router : null);
+      }
+    } else if (hasRouter) {
+      const pos = getRouterPosition(navRequest.router);
+      setTransformTransition('transform 0.35s cubic-bezier(0.4, 0, 0.2, 1)');
+      setTransform(prev => ({
+        ...prev,
+        x: (canvasWidth / 2) - pos.x * prev.scale,
+        y: (canvasHeight / 2) - pos.y * prev.scale,
+      }));
+    }
+
+    if (hasRouter) {
+      setSelectedRouter(navRequest.router);
+    }
+
+    if (navRequest.flit !== null && navRequest.flit !== undefined) {
+      const flitId = Number(navRequest.flit);
+      if (!Number.isNaN(flitId) && flitId >= 0) {
+        fetch(`/api/vcd/flit-trace?path=${encodeURIComponent(filePath)}&flit=${flitId}&max_cycles=1`)
+          .then(res => res.json())
+          .then(data => {
+            if (data.error) return;
+            const headFlitId = data.flit ?? data.flits?.[0];
+            const timedRoute = data.timedRoute || [];
+            const routerTimeline = (data.routerTimeline && data.routerTimeline.length > 0)
+              ? data.routerTimeline
+              : timedRoute.map(h => ({ router: h.router, enterCycle: null, exitCycle: h.cycle }));
+            if (headFlitId == null || (routerTimeline.length === 0 && !data.inject)) return;
+            const route = routerTimeline.map(h => h.router);
+            setSelectedFlit({ flit: headFlitId, pkt: data.pkt ?? null, route });
+            if (!hasCycle) {
+              const firstHop = routerTimeline[0];
+              const initialCycle = data.inject?.cycle ?? firstHop?.enterCycle ?? firstHop?.exitCycle;
+              const initialRouter = hasRouter ? navRequest.router : (firstHop?.router ?? data.inject?.node);
+              if (initialCycle != null) {
+                seekAndFocusHop(initialCycle, initialRouter);
+              }
+            }
+          })
+          .catch(() => { });
+      }
+    }
+  }, [navRequest, meta, loading, routerCount, filePath, seekAndFocusHop, getRouterPosition, canvasWidth, canvasHeight]);
 
   // Build list of routers with layout positions
   const routers = useMemo(() => {

@@ -21,7 +21,7 @@ const getTabLabel = (path) => {
   return path.split('/').pop();
 };
 
-export const MainContentWindow = ({ openFiles, activeFile, activeLine, fileContents, dirtyFiles, isLoading, onTabClick, onCloseTab, onUpdateFile, onEditContent, onFileClick, onSendMessage, onAddMessage, onToast, leftCollapsed, onToggleLeftSidebar, forceCollapseBoth, forceExpandBoth, sessions, sessionId, editorGetterRef, editorLineGetterRef, logsUpdate }) => {
+export const MainContentWindow = ({ openFiles, activeFile, activeLine, fileContents, dirtyFiles, isLoading, onTabClick, onCloseTab, onUpdateFile, onEditContent, onFileClick, onSendMessage, onAddMessage, onToast, leftCollapsed, onToggleLeftSidebar, forceCollapseBoth, forceExpandBoth, sessions, sessionId, editorGetterRef, editorLineGetterRef, logsUpdate, logsExpandRequest, traceNavRequest }) => {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [vizStates, setVizStates] = useState({});
   const [waveStates, setWaveStates] = useState({});
@@ -76,6 +76,7 @@ export const MainContentWindow = ({ openFiles, activeFile, activeLine, fileConte
               filePath={activeFile.slice('waveform:'.length)}
               initialState={waveStates[activeFile]}
               onStateChange={(state) => setWaveStates(prev => ({ ...prev, [activeFile]: state }))}
+              navRequest={traceNavRequest?.tab === activeFile ? traceNavRequest : null}
             />
           </div>
         )}
@@ -88,6 +89,7 @@ export const MainContentWindow = ({ openFiles, activeFile, activeLine, fileConte
               onToggleLeftSidebar={onToggleLeftSidebar} 
               initialState={vizStates[activeFile]}
               onStateChange={(state) => setVizStates(prev => ({...prev, [activeFile]: state}))}
+              navRequest={traceNavRequest?.tab === activeFile ? traceNavRequest : null}
             />
           </div>
         )}
@@ -96,7 +98,7 @@ export const MainContentWindow = ({ openFiles, activeFile, activeLine, fileConte
           activeFile.startsWith('simulation-runner:') ? (
             <SimulationRunner sessions={sessions} sessionId={sessionId} onToast={onToast} forceCollapseBoth={forceCollapseBoth} forceExpandBoth={forceExpandBoth} />
           ) : activeFile.startsWith('logs-viewer:') ? (
-            <LogsViewer session={activeFile.split(':')[1]} onFileClick={onFileClick} logsUpdate={logsUpdate} />
+            <LogsViewer session={activeFile.split(':')[1]} onFileClick={onFileClick} logsUpdate={logsUpdate} expandRequest={logsExpandRequest} />
           ) : (
             <CodeEditor
               filePath={activeFile}

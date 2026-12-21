@@ -7,6 +7,7 @@ import subprocess
 import logging
 import asyncio
 from typing import Optional
+from models.config_validator import validate_booksim_config_file
 from paths import get_project_root, sanitize_path
 from models.booksim_git import (
     build_booksim,
@@ -144,7 +145,23 @@ async def run_simulation(request: Request, payload: dict = Body(...)):
     source_path = sanitize_path(config_path, must_exist=True)
     if not source_path or not os.path.isfile(source_path):
         return {"error": f"Invalid config file: {config_path}"}
-        
+
+    # 1b. Validate config before creating a run folder or spawning BookSim
+    validation = await asyncio.to_thread(
+        validate_booksim_config_file,
+        source_path,
+        username=username,
+        session_name=session_name,
+        project_root=root_dir,
+    )
+    if not validation["valid"]:
+        first_err = validation["errors"][0]
+        line_prefix = f"Line {first_err['line']}: " if first_err.get("line") else ""
+        return {
+            "error": f"Invalid config file: {line_prefix}{first_err['message']}",
+            "validation": validation,
+        }
+
     # 2. Determine base log directory
     base_log_dir = os.path.join(root_dir, "logs", username, session_name)
     os.makedirs(base_log_dir, exist_ok=True)

@@ -3,7 +3,7 @@ import { fetchChatHistory } from '../utils/historyUtils';
 import { setupWebSocket } from '../utils/wsUtils';
 import { isTokenExpired, notifyAuthExpired } from '../utils/authUtils';
 
-export const useChatManagement = (sessionId, handleOpenFilePreview, handleSilentFileUpdate, token, handleGitStatusChanged, getUiContext, handleLogsChanged) => {
+export const useChatManagement = (sessionId, handleOpenFilePreview, handleSilentFileUpdate, token, handleGitStatusChanged, getUiContext, handleLogsChanged, handleOpenLogs, handleTraceNavigate) => {
   const [messages, setMessages] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
   const [isConnecting, setIsConnecting] = useState(true);
@@ -14,6 +14,8 @@ export const useChatManagement = (sessionId, handleOpenFilePreview, handleSilent
   const handleGitStatusChangedRef = useRef(handleGitStatusChanged);
   const getUiContextRef = useRef(getUiContext);
   const handleLogsChangedRef = useRef(handleLogsChanged);
+  const handleOpenLogsRef = useRef(handleOpenLogs);
+  const handleTraceNavigateRef = useRef(handleTraceNavigate);
 
   useEffect(() => {
     handleOpenFilePreviewRef.current = handleOpenFilePreview;
@@ -21,7 +23,9 @@ export const useChatManagement = (sessionId, handleOpenFilePreview, handleSilent
     handleGitStatusChangedRef.current = handleGitStatusChanged;
     getUiContextRef.current = getUiContext;
     handleLogsChangedRef.current = handleLogsChanged;
-  }, [handleOpenFilePreview, handleSilentFileUpdate, handleGitStatusChanged, getUiContext, handleLogsChanged]);
+    handleOpenLogsRef.current = handleOpenLogs;
+    handleTraceNavigateRef.current = handleTraceNavigate;
+  }, [handleOpenFilePreview, handleSilentFileUpdate, handleGitStatusChanged, getUiContext, handleLogsChanged, handleOpenLogs, handleTraceNavigate]);
 
   useEffect(() => {
     if (!sessionId || !token) {
@@ -110,7 +114,9 @@ export const useChatManagement = (sessionId, handleOpenFilePreview, handleSilent
         (data) => handleOpenFilePreviewRef.current(data),
         (data) => handleSilentFileUpdateRef.current(data),
         (status) => handleGitStatusChangedRef.current?.(status),
-        (path) => handleLogsChangedRef.current?.(path)
+        (path) => handleLogsChangedRef.current?.(path),
+        (payload) => handleOpenLogsRef.current?.(payload),
+        (payload) => handleTraceNavigateRef.current?.(payload)
       );
       currentWs = ws;
       setSocket(ws);

@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Folder, FolderOpen, FileText, Activity, Clock, BarChart2, Network, ExternalLink, ChevronDown, ChevronRight, MoreVertical, Edit2, Trash2, Check, X } from 'lucide-react';
 import { fetchFiles, fetchRunStats, deleteItem, renameItem } from '../../utils/fileUtils';
 
-export const LogsViewer = ({ session, onFileClick, logsUpdate }) => {
+export const LogsViewer = ({ session, onFileClick, logsUpdate, expandRequest }) => {
   const [folders, setFolders] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -27,6 +27,9 @@ export const LogsViewer = ({ session, onFileClick, logsUpdate }) => {
   const refreshTimerRef = useRef(null);
   const pendingRunPathsRef = useRef(new Set());
   const lastRevisionRef = useRef(logsUpdate?.revision || 0);
+  const folderCardRefs = useRef({});
+  const handledExpandNonceRef = useRef(null);
+  const retriedExpandNonceRef = useRef(null);
 
   useEffect(() => {
     openFoldersRef.current = openFolders;
@@ -114,26 +117,47 @@ export const LogsViewer = ({ session, onFileClick, logsUpdate }) => {
     return () => window.removeEventListener('click', handleClickOutside);
   }, []);
 
-  const toggleFolder = async (folderPath) => {
-    const isOpen = openFolders[folderPath];
-
-    // Toggle run folder open state
-    setOpenFolders(prev => ({ ...prev, [folderPath]: !isOpen }));
-
-    // Fetch content and stats when opening run folder
-    if (!isOpen) {
-      if (!folderContents[folderPath]) {
-        fetchFiles(folderPath)
-          .then(items => setFolderContents(prev => ({ ...prev, [folderPath]: items })))
-          .catch(err => console.error("Failed to load folder contents", err));
-      }
-      if (!folderStats[folderPath]) {
-        fetchRunStats(folderPath)
-          .then(res => setFolderStats(prev => ({ ...prev, [folderPath]: res })))
-          .catch(err => console.error("Failed to load run stats", err));
-      }
+  const openFolder = useCallback((folderPath) => {
+    setOpenFolders(prev => ({ ...prev, [folderPath]: true }));
+    if (!folderContents[folderPath]) {
+      fetchFiles(folderPath)
+        .then(items => setFolderContents(prev => ({ ...prev, [folderPath]: items })))
+        .catch(err => console.error("Failed to load folder contents", err));
     }
+    if (!folderStats[folderPath]) {
+      fetchRunStats(folderPath)
+        .then(res => setFolderStats(prev => ({ ...prev, [folderPath]: res })))
+        .catch(err => console.error("Failed to load run stats", err));
+    }
+  }, [folderContents, folderStats]);
+
+  const toggleFolder = async (folderPath) => {
+    if (openFolders[folderPath]) {
+      setOpenFolders(prev => ({ ...prev, [folderPath]: false }));
+      return;
+    }
+    openFolder(folderPath);
   };
+
+  useEffect(() => {
+    if (!expandRequest?.folderName || !expandRequest?.nonce || loading) return;
+    if (handledExpandNonceRef.current === expandRequest.nonce) return;
+
+    const match = folders.find(f => f.name === expandRequest.folderName);
+    if (!match) {
+      if (retriedExpandNonceRef.current !== expandRequest.nonce) {
+        retriedExpandNonceRef.current = expandRequest.nonce;
+        loadFolders({ silent: true });
+      }
+      return;
+    }
+
+    handledExpandNonceRef.current = expandRequest.nonce;
+    openFolder(match.path);
+    requestAnimationFrame(() => {
+      folderCardRefs.current[match.path]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  }, [expandRequest, folders, loading, loadFolders, openFolder]);
 
   const toggleFilesDropdown = (folderPath) => {
     setOpenFilesDropdown(prev => ({ ...prev, [folderPath]: !prev[folderPath] }));
@@ -207,6 +231,13 @@ export const LogsViewer = ({ session, onFileClick, logsUpdate }) => {
           return (
             <div
               key={folder.path}
+              ref={(el) => {
+                if (el) {
+                  folderCardRefs.current[folder.path] = el;
+                } else {
+                  delete folderCardRefs.current[folder.path];
+                }
+              }}
               style={{
                 display: 'flex',
                 flexDirection: 'column',

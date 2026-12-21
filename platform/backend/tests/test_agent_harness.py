@@ -2864,6 +2864,150 @@ async def test_vcd_tools_emit_soft_skill_hint_once_per_turn(tmp_path, monkeypatc
     assert "hint" not in json.loads(r2_raw)
 
 
+@pytest.mark.asyncio
+async def test_open_logs_and_open_trace_view_tools(test_db, tmp_path):
+    manager = _DummyManager(test_db, client_id="alice:s1")
+    session_dir = tmp_path / "logs" / "alice" / "Study"
+    run_with_vcd = session_dir / "run_01_mesh"
+    run_without_vcd = session_dir / "run_02_novcd"
+    run_with_vcd.mkdir(parents=True)
+    run_without_vcd.mkdir(parents=True)
+    (run_with_vcd / "booksim.vcd.gz").write_bytes(b"fake")
+
+    ctx = ToolContext(
+        username="alice",
+        session_id="s1",
+        session_title="Study",
+        manager=manager,
+        chat_db=test_db,
+        compound_key="alice:s1",
+        project_root=str(tmp_path),
+    )
+
+    # open_logs without folder
+    r0, _, err0 = await execute_tool("open_logs", json.dumps({}), ctx)
+    assert err0 is False
+    assert json.loads(r0)["run_folder"] is None
+    assert manager.sent[-1] == (
+        "alice:s1",
+        {"type": "open-logs", "tab": "logs-viewer:alice/Study", "run_folder": None},
+    )
+
+    # open_logs with valid run folder
+    r1, _, err1 = await execute_tool("open_logs", json.dumps({"run_folder": "run_01_mesh"}), ctx)
+    assert err1 is False
+    assert manager.sent[-1] == (
+        "alice:s1",
+        {"type": "open-logs", "tab": "logs-viewer:alice/Study", "run_folder": "run_01_mesh"},
+    )
+
+    # open_logs rejects traversal and unknown folder (returning available_runs)
+    _, _, err_trav = await execute_tool("open_logs", json.dumps({"run_folder": "../other"}), ctx)
+    assert err_trav is True
+    bad_raw, _, err_bad = await execute_tool("open_logs", json.dumps({"run_folder": "run_99"}), ctx)
+    assert err_bad is True
+    assert "run_01_mesh" in json.loads(bad_raw)["available_runs"]
+
+    # open_trace_view: replay (Network Visualizer)
+    rr, _, err_r = await execute_tool(
+        "open_trace_view",
+        json.dumps({"run_folder": "run_01_mesh", "view": "replay"}),
+        ctx,
+    )
+    assert err_r is False
+    assert manager.sent[-1] == (
+        "alice:s1",
+        {"type": "file-preview", "data": "logs/alice/Study/run_01_mesh/booksim.vcd.gz"},
+    )
+
+    # open_trace_view: waveform (Waveform View)
+    rw, _, err_w = await execute_tool(
+        "open_trace_view",
+        json.dumps({"run_folder": "run_01_mesh", "view": "waveform"}),
+        ctx,
+    )
+    assert err_w is False
+    assert manager.sent[-1] == (
+        "alice:s1",
+        {"type": "file-preview", "data": "waveform:logs/alice/Study/run_01_mesh/booksim.vcd.gz"},
+    )
+
+    # open_trace_view with cycle, router, and flit emits trace-navigate
+    rn_raw, _, err_n = await execute_tool(
+        "open_trace_view",
+        json.dumps({"run_folder": "run_01_mesh", "view": "replay", "cycle": 142, "router": 5, "flit": 18}),
+        ctx,
+    )
+    assert err_n is False
+    rn = json.loads(rn_raw)
+    assert rn["cycle"] == 142
+    assert rn["router"] == 5
+    assert rn["flit"] == 18
+    assert manager.sent[-1] == (
+        "alice:s1",
+        {
+            "type": "trace-navigate",
+            "tab": "logs/alice/Study/run_01_mesh/booksim.vcd.gz",
+            "filepath": "logs/alice/Study/run_01_mesh/booksim.vcd.gz",
+            "view": "replay",
+            "cycle": 142,
+            "router": 5,
+            "flit": 18,
+        },
+    )
+
+    # open_trace_view waveform with cycle
+    rw_nav, _, err_wnav = await execute_tool(
+        "open_trace_view",
+        json.dumps({"run_folder": "run_01_mesh", "view": "waveform", "cycle": 80}),
+        ctx,
+    )
+    assert err_wnav is False
+    assert json.loads(rw_nav)["cycle"] == 80
+    assert manager.sent[-1] == (
+        "alice:s1",
+        {
+            "type": "trace-navigate",
+            "tab": "waveform:logs/alice/Study/run_01_mesh/booksim.vcd.gz",
+            "filepath": "logs/alice/Study/run_01_mesh/booksim.vcd.gz",
+            "view": "waveform",
+            "cycle": 80,
+            "router": None,
+            "flit": None,
+        },
+    )
+
+    # open_trace_view rejects invalid negative/bool cycle
+    _, _, err_neg = await execute_tool(
+        "open_trace_view",
+        json.dumps({"run_folder": "run_01_mesh", "view": "replay", "cycle": -5}),
+        ctx,
+    )
+    assert err_neg is True
+    _, _, err_bool = await execute_tool(
+        "open_trace_view",
+        json.dumps({"run_folder": "run_01_mesh", "view": "replay", "cycle": True}),
+        ctx,
+    )
+    assert err_bool is True
+
+    # open_trace_view rejects invalid view and run without VCD
+    _, _, err_view = await execute_tool(
+        "open_trace_view",
+        json.dumps({"run_folder": "run_01_mesh", "view": "invalid"}),
+        ctx,
+    )
+    assert err_view is True
+    novcd_raw, _, err_novcd = await execute_tool(
+        "open_trace_view",
+        json.dumps({"run_folder": "run_02_novcd", "view": "waveform"}),
+        ctx,
+    )
+    assert err_novcd is True
+    assert "No VCD trace" in json.loads(novcd_raw)["error"]
+
+
+
 
 
 

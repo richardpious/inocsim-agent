@@ -146,7 +146,7 @@ export const useFileManagement = () => {
 
   const handleOpenFilePreview = useCallback(async (filePath) => {
     if (!filePath) return;
-    if (filePath.endsWith('.vcd') || filePath.endsWith('.vcd.gz')) {
+    if (filePath.startsWith('waveform:') || filePath.endsWith('.vcd') || filePath.endsWith('.vcd.gz')) {
       setOpenFiles(prev => prev.includes(filePath) ? prev : [...prev, filePath]);
       setActiveFile(filePath);
       return;
@@ -296,6 +296,13 @@ export const useFileManagement = () => {
     });
   }, []);
 
+  const openLogsTab = useCallback((tabPath) => {
+    if (!tabPath) return;
+    setOpenFiles(prev => prev.includes(tabPath) ? prev : [...prev, tabPath]);
+    setHasUnreadLogs(false);
+    setActiveFile(tabPath);
+  }, []);
+
   return {
     openFiles,
     activeFile,
@@ -305,6 +312,7 @@ export const useFileManagement = () => {
     clearUnreadLogs,
     handleFileClick,
     handleOpenFilePreview,
+    openLogsTab,
     handleSilentFileUpdate,
     handleCloseFile,
     handleUpdateFileContent,

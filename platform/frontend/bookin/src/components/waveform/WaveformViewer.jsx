@@ -180,7 +180,7 @@ const ScopeTreeNode = ({ node, depth, expandedScopes, onToggleScope, addedIdSet,
   );
 };
 
-export const WaveformViewer = ({ filePath, initialState, onStateChange }) => {
+export const WaveformViewer = ({ filePath, initialState, onStateChange, navRequest }) => {
   const [meta, setMeta] = useState(null);
   const [loadedPath, setLoadedPath] = useState(null);
   const [errorState, setErrorState] = useState({ path: null, message: null });
@@ -563,6 +563,8 @@ export const WaveformViewer = ({ filePath, initialState, onStateChange }) => {
     setViewRange({ start: minT, end: Math.max(minT + 1, maxT) });
   }, [meta]);
 
+  const handledNavNonceRef = useRef(null);
+
   const handleStepEdge = useCallback(
     (direction) => {
       const targetSig =
@@ -590,6 +592,29 @@ export const WaveformViewer = ({ filePath, initialState, onStateChange }) => {
     },
     [addedSignals, selectedSignalId, cursorTime, filePath, clampRange]
   );
+
+  useEffect(() => {
+    if (!navRequest?.nonce || !meta || loadedPath !== filePath) return;
+    if (navRequest.cycle === null || navRequest.cycle === undefined) return;
+    if (handledNavNonceRef.current === navRequest.nonce) return;
+    handledNavNonceRef.current = navRequest.nonce;
+
+    const minT = meta.timeline?.startTime ?? 0;
+    const maxT = meta.timeline?.endTime ?? 100;
+    const rawTarget = Number(navRequest.cycle);
+    if (Number.isNaN(rawTarget)) return;
+    const targetTime = Math.max(minT, Math.min(maxT, rawTarget));
+
+    setCursorTime(targetTime);
+    setViewRange((prev) => {
+      if (!prev) {
+        return clampRange(targetTime - 10, targetTime + 10);
+      }
+      if (targetTime >= prev.start && targetTime <= prev.end) return prev;
+      const half = Math.max(1, (prev.end - prev.start) / 2);
+      return clampRange(targetTime - half, targetTime + half);
+    });
+  }, [navRequest, meta, loadedPath, filePath, clampRange]);
 
   // Column resizers
   useEffect(() => {
