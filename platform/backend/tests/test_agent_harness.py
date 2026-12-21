@@ -1088,7 +1088,9 @@ def _tool_row(
     }
 
 
-def test_build_messages_recency_tiered_tool_history(test_db):
+def test_build_messages_immutable_tool_history(test_db):
+    from agent_harness.harness import TOOL_HISTORY_RESULT_CHARS
+
     user_id = test_db.add_user("tier_user", "pw")
     sid = "sess-tier"
     test_db.create_session(sid, user_id, title="TierTest")
@@ -1097,6 +1099,7 @@ def test_build_messages_recency_tiered_tool_history(test_db):
         "packet_latency_avg": 24.3,
         "network_latency_avg": 19.1,
         "accepted_packet_rate": 0.34,
+        "injected_packet_rate": 0.35,
         "hops_avg": 5.3,
         "total_cycles": 10000,
     }
@@ -1107,13 +1110,13 @@ def test_build_messages_recency_tiered_tool_history(test_db):
         "metrics": sim_metrics,
     })
 
-    # Turn 1 (older): full sim metrics should be condensed to _OLDER_SIM_METRICS
+    # Turn 1 (older)
     test_db.add_message(sid, "user", "Run old mesh")
     test_db.update_tool_message(sid, "t1", _tool_row("t1", "run_simulation", {"config_filepath": "configs/old.cfg", "run_descriptor": "old"}, sim_ok))
     test_db.update_tool_message(sid, "t2", _tool_row("t2", "exec_cmd", {"command": "make"}, json.dumps({"stdout": "OK " * 200})))
     test_db.add_message(sid, "agent", "Old sim finished.")
 
-    # Turn 2 (recent - 2nd last assistant turn): full metrics + bulky args stripped
+    # Turn 2 (middle)
     test_db.add_message(sid, "user", "Write and run new mesh")
     test_db.update_tool_message(sid, "t3", _tool_row("t3", "write_file", {"path": "configs/new.cfg", "content": "SECRET_FILE_CONTENT_XYZ"}, json.dumps({"success": True, "path": "configs/new.cfg", "bytes": 412})))
     test_db.update_tool_message(sid, "t4", _tool_row("t4", "edit_file", {"path": "booksim/src/x.cpp", "old_text": "OLD_SNIPPET", "new_text": "NEW_SNIPPET"}, json.dumps({"success": True, "path": "logs/tier_user/booksim/src/x.cpp"})))
@@ -1121,10 +1124,10 @@ def test_build_messages_recency_tiered_tool_history(test_db):
     test_db.update_tool_message(sid, "t6", _tool_row("t6", "run_simulation", {"config_filepath": "configs/new.cfg", "run_descriptor": "new"}, sim_ok))
     test_db.add_message(sid, "agent", "New sim finished.")
 
-    # Turn 3 (recent - last assistant turn): failed exec_cmd + malformed JSON skipped
+    # Turn 3 (latest assistant turn): identical exec_cmd result + failed sim + malformed JSON skipped
     test_db.add_message(sid, "user", "Check build")
     test_db.add_message(sid, "tool", "{not valid json")
-    test_db.update_tool_message(sid, "t7", _tool_row("t7", "exec_cmd", {"command": "make -j2"}, json.dumps({"stdout": "BUILD_TAIL " * 40})))
+    test_db.update_tool_message(sid, "t7", _tool_row("t7", "exec_cmd", {"command": "make"}, json.dumps({"stdout": "OK " * 200})))
     test_db.update_tool_message(sid, "t8", _tool_row("t8", "run_simulation", {"config_filepath": "configs/bad.cfg", "run_descriptor": "bad"}, json.dumps({"success": False, "error": "BookSim failed with exit code 1.", "log_snippet": "FATAL syntax error line 42"}), is_error=True))
     test_db.add_message(sid, "agent", "Build checked.")
 
@@ -1136,31 +1139,41 @@ def test_build_messages_recency_tiered_tool_history(test_db):
     asst_msgs = [m["content"] for m in msgs if m["role"] == "assistant"]
     assert len(asst_msgs) == 3
 
-    older, recent_prev, recent_last = asst_msgs
-    # Older turn: condensed sim metrics & capped exec_cmd preview
-    assert "packet_latency_avg=24.3" in older
-    assert "accepted_packet_rate=0.34" in older
-    assert "total_cycles=10000" in older
-    assert "network_latency_avg=19.1" not in older
-    assert "hops_avg=5.3" not in older
-    older_exec_line = next(line for line in older.splitlines() if "exec_cmd" in line)
-    assert len(older_exec_line) < 220
+    older, mid, latest = asst_msgs
+    # Older and newer run_simulation digests carry the same canonical fields and metrics
+    for block in (older, mid):
+        assert "config_file=configs/mesh.cfg" in block
+        assert "packet_latency_avg=24.3" in block
+        assert "accepted_packet_rate=0.34" in block
+        assert "injected_packet_rate=0.35" in block
+        assert "hops_avg=5.3" in block
+        assert "total_cycles=10000" in block
+        sim_line = next(line for line in block.splitlines() if "run_simulation(" in line)
+        digest_part = sim_line.split(" -> ", 1)[1]
+        assert len(digest_part) <= TOOL_HISTORY_RESULT_CHARS
 
-    # Recent turn 2: full metrics, bulky args and read_file body omitted
-    assert "network_latency_avg=19.1" in recent_prev
-    assert "hops_avg=5.3" in recent_prev
-    assert "SECRET_FILE_CONTENT_XYZ" not in recent_prev
-    assert "OLD_SNIPPET" not in recent_prev
-    assert "NEW_SNIPPET" not in recent_prev
-    assert "RAW_BODY_SHOULD_NOT_APPEAR" not in recent_prev
-    assert "412 bytes" in recent_prev
+    # Identical tool call produces byte-identical digest regardless of turn age
+    older_exec_line = next(line for line in older.splitlines() if "exec_cmd(" in line)
+    latest_exec_line = next(line for line in latest.splitlines() if "exec_cmd(" in line)
+    assert older_exec_line == latest_exec_line
 
-    # Recent turn 3: malformed tool row skipped, error + log_snippet preserved
-    assert "BUILD_TAIL" in recent_last
-    recent_exec_line = next(line for line in recent_last.splitlines() if "exec_cmd" in line)
-    assert len(recent_exec_line) > len(older_exec_line)
-    assert "BookSim failed with exit code 1." in recent_last
-    assert "FATAL syntax error line 42" in recent_last
+    # Bulky args and read_file body omitted
+    assert "SECRET_FILE_CONTENT_XYZ" not in mid
+    assert "OLD_SNIPPET" not in mid
+    assert "NEW_SNIPPET" not in mid
+    assert "RAW_BODY_SHOULD_NOT_APPEAR" not in mid
+    assert "412 bytes" in mid
+
+    # Malformed tool row skipped, error + log_snippet preserved
+    assert "BookSim failed with exit code 1." in latest
+    assert "FATAL syntax error line 42" in latest
+
+    # Backwards-compatible recent kwarg is accepted and ignored
+    raw_row = json.dumps(_tool_row("tb", "exec_cmd", {"command": "make"}, json.dumps({"stdout": "Z " * 300})))
+    assert h._summarize_tool_row(raw_row, recent=True) == h._summarize_tool_row(raw_row, recent=False)
+    assert h._format_tool_result_digest("exec_cmd", json.dumps({"stdout": "Z " * 300}), False, "completed", recent=True) == (
+        h._format_tool_result_digest("exec_cmd", json.dumps({"stdout": "Z " * 300}), False, "completed", recent=False)
+    )
 
 
 def test_build_messages_flushes_orphan_tools_and_respects_budget(test_db, monkeypatch):
@@ -2205,5 +2218,294 @@ def test_ws_startup_error_persisted_with_bracket_prefix_and_filtered(client, aut
 
     msgs = AgentHarness()._build_messages(app.state.chat_db, session_id, "SYS", "follow-up")
     assert all("startup kaboom" not in str(m.get("content", "")) for m in msgs)
+
+
+def test_prefix_immutability_and_session_context_placement(test_db, tmp_path, monkeypatch):
+    user_id = test_db.add_user("cache_user", "pw")
+    sid = "sess-cache"
+    test_db.create_session(sid, user_id, title="CacheStudy")
+
+    user_dir = tmp_path / "logs" / "cache_user"
+    user_dir.mkdir(parents=True)
+    mem_file = user_dir / "MEMORY.md"
+    mem_file.write_text("Memory v1", encoding="utf-8")
+
+    sim_ok = json.dumps({
+        "success": True,
+        "run_directory": "logs/cache_user/CacheStudy/run_01",
+        "config_file": "configs/mesh.cfg",
+        "metrics": {
+            "packet_latency_avg": 18.2,
+            "network_latency_avg": 14.0,
+            "accepted_packet_rate": 0.4,
+            "hops_avg": 4.0,
+            "total_cycles": 5000,
+        },
+    })
+
+    # Turn 1 (with tool call) and Turn 2
+    test_db.add_message(sid, "user", "Turn 1 prompt")
+    test_db.update_tool_message(sid, "tc1", _tool_row("tc1", "run_simulation", {"config_filepath": "configs/mesh.cfg"}, sim_ok))
+    test_db.update_tool_message(sid, "tc2", _tool_row("tc2", "exec_cmd", {"command": "make"}, json.dumps({"stdout": "OK " * 150})))
+    test_db.add_message(sid, "agent", "Turn 1 reply")
+
+    test_db.add_message(sid, "user", "Turn 2 prompt")
+    test_db.add_message(sid, "agent", "Turn 2 reply")
+
+    # Turn 3 prompt
+    test_db.add_message(sid, "user", "Turn 3 prompt")
+
+    h = AgentHarness()
+    monkeypatch.setattr(h, "_project_root", str(tmp_path))
+    sys_prompt = "STATIC_SYS"
+    ctx_v1 = h._build_session_context_note("cache_user", "CacheStudy")
+    msgs_t3 = h._build_messages(test_db, sid, sys_prompt, "Turn 3 prompt", ctx_v1)
+
+    # Session context attached only to latest user turn (turns[-1]), not turns[0]
+    assert "[Session Context]" not in msgs_t3[1]["content"]
+    assert "[Session Context]" in msgs_t3[-1]["content"]
+    assert "Memory v1" in msgs_t3[-1]["content"]
+    assert all("[Session Context]" not in m["content"] for m in msgs_t3[:-1])
+
+    # Finish Turn 3, update MEMORY.md, start Turn 4
+    test_db.add_message(sid, "agent", "Turn 3 reply")
+    mem_file.write_text("Memory v2 updated", encoding="utf-8")
+    test_db.add_message(sid, "user", "Turn 4 prompt")
+
+    ctx_v2 = h._build_session_context_note("cache_user", "CacheStudy")
+    msgs_t4 = h._build_messages(test_db, sid, sys_prompt, "Turn 4 prompt", ctx_v2)
+
+    # System prompt and every turn prior to Turn 3 user message are byte-identical
+    assert msgs_t4[0] == msgs_t3[0]
+    assert msgs_t4[:-3] == msgs_t3[:-1]
+    assert "Memory v2 updated" in msgs_t4[-1]["content"]
+    assert all("[Session Context]" not in m["content"] for m in msgs_t4[:-1])
+
+
+def test_hysteresis_trimming_and_compaction(test_db, monkeypatch):
+    import agent_harness.harness as harness_mod
+
+    # 1. _build_messages hysteresis: trims to <= int(history_budget * 0.75)
+    user_id = test_db.add_user("hyst_user", "pw")
+    sid = "sess-hyst"
+    test_db.create_session(sid, user_id, title="HystTest")
+    for i in range(30):
+        test_db.add_message(sid, "user", f"U{i} " + ("u" * 980))
+        test_db.add_message(sid, "agent", f"A{i} " + ("a" * 980))
+    test_db.add_message(sid, "user", "Latest short prompt")
+
+    monkeypatch.setattr(harness_mod, "MAX_HISTORY_CHARS", 25_000)
+    h = AgentHarness()
+    msgs = h._build_messages(test_db, sid, "SYS", "Latest short prompt")
+    hist_chars = sum(len(m["content"]) for m in msgs[1:])
+    assert hist_chars <= int(25_000 * harness_mod.COMPACTION_LOW_WATER_RATIO)
+    assert msgs[1]["role"] == "user"
+    assert msgs[-1]["content"] == "Latest short prompt"
+
+    # 2. _compact_messages_for_step hysteresis at MAX_CONTEXT_CHARS
+    sys_msg = {"role": "system", "content": "S" * 1_000}
+    conv = [sys_msg]
+    for i in range(20):
+        conv.append({"role": "user", "content": f"U{i} " + ("x" * 3_500)})
+        conv.append({"role": "assistant", "content": f"A{i} " + ("y" * 3_500)})
+    conv.append({"role": "user", "content": "Current anchor"})
+    assert sum(AgentHarness._message_char_len(m) for m in conv) > harness_mod.MAX_CONTEXT_CHARS
+
+    compacted = AgentHarness._compact_messages_for_step(conv)
+    low_water = int(harness_mod.MAX_CONTEXT_CHARS * harness_mod.COMPACTION_LOW_WATER_RATIO)
+    compacted_len = sum(AgentHarness._message_char_len(m) for m in compacted)
+    assert compacted_len <= low_water
+
+    # Adding a small step stays within runway and does not trigger another front pop
+    next_step = [
+        *compacted,
+        {"role": "assistant", "content": "small step " + ("z" * 1_000)},
+        {"role": "user", "content": "follow up"},
+    ]
+    assert AgentHarness._compact_messages_for_step(next_step) == next_step
+
+    # 3. Explicit smaller max_chars compacts directly to max_chars (not 0.75 * max_chars)
+    small_conv = [
+        {"role": "system", "content": "S" * 100},
+        {"role": "user", "content": "U1 " + ("x" * 400)},
+        {"role": "assistant", "content": "A1 " + ("y" * 400)},
+        {"role": "user", "content": "U2 " + ("x" * 400)},
+        {"role": "assistant", "content": "A2 " + ("y" * 400)},
+        {"role": "user", "content": "Final"},
+    ]
+    # Total ~1715; max_chars=1000 drops only oldest pair (~806) -> ~909 (> 750)
+    emergency = AgentHarness._compact_messages_for_step(small_conv, max_chars=1000)
+    emergency_len = sum(AgentHarness._message_char_len(m) for m in emergency)
+    assert 750 < emergency_len <= 1000
+
+
+def test_extract_cache_metrics_and_prefix_hash():
+    from agent_harness.harness import _extract_cache_metrics, _hash_messages_prefix
+
+    assert _extract_cache_metrics(None) == {
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "cached_tokens": None,
+        "cache_hit_ratio": None,
+    }
+    assert _extract_cache_metrics({
+        "prompt_tokens": 1000,
+        "completion_tokens": 200,
+        "prompt_tokens_details": {"cached_tokens": 750},
+    }) == {
+        "prompt_tokens": 1000,
+        "completion_tokens": 200,
+        "cached_tokens": 750,
+        "cache_hit_ratio": 0.75,
+    }
+    assert _extract_cache_metrics({
+        "prompt_tokens": 800,
+        "completion_tokens": 50,
+        "prompt_cache_hit_tokens": 200,
+    }) == {
+        "prompt_tokens": 800,
+        "completion_tokens": 50,
+        "cached_tokens": 200,
+        "cache_hit_ratio": 0.25,
+    }
+    assert _extract_cache_metrics({
+        "input_tokens": 500,
+        "output_tokens": 100,
+        "cached_tokens": 0,
+        "cache_metrics_reported": False,
+    }) == {
+        "prompt_tokens": 500,
+        "completion_tokens": 100,
+        "cached_tokens": 0,
+        "cache_hit_ratio": None,
+    }
+    assert _extract_cache_metrics({"prompt_tokens": 0, "cached_tokens": 0}) == {
+        "prompt_tokens": 0,
+        "completion_tokens": None,
+        "cached_tokens": 0,
+        "cache_hit_ratio": None,
+    }
+
+    h1 = _hash_messages_prefix([{"role": "system", "content": "S"}, {"role": "user", "content": "A"}])
+    h2 = _hash_messages_prefix([{"role": "system", "content": "S"}, {"role": "user", "content": "B"}])
+    h3 = _hash_messages_prefix([{"role": "system", "content": "S2"}, {"role": "user", "content": "B"}])
+    assert len(h1) == 16
+    assert h1 == h2
+    assert h2 != h3
+
+
+@pytest.mark.asyncio
+async def test_llm_step_trace_telemetry_and_full_prompt_flag(test_db, tmp_path, monkeypatch):
+    import agent_harness.harness as harness_mod
+
+    monkeypatch.setattr(harness_mod, "MAX_AGENT_STEPS", 1)
+    monkeypatch.delenv("INOCSIM_TRACE_FULL_PROMPTS", raising=False)
+
+    user_id = test_db.add_user("tel_user", "pw")
+    sid = "sess-tel"
+    test_db.create_session(sid, user_id, title="TelemetryStudy")
+    mgr = _DummyManager(test_db, client_id=f"tel_user:{sid}")
+    busy = set()
+
+    async def telemetry_stream(messages, tools, model, thinking_level):
+        if tools:
+            yield {
+                "type": "tool_calls",
+                "calls": [
+                    {
+                        "id": "call_tel",
+                        "type": "function",
+                        "function": {"name": "list_dir", "arguments": '{"path":"."}'},
+                    }
+                ],
+            }
+            yield {
+                "type": "finish",
+                "finish_reason": "tool_calls",
+                "usage": {
+                    "prompt_tokens": 1000,
+                    "completion_tokens": 50,
+                    "prompt_tokens_details": {"cached_tokens": 600},
+                    "cache_metrics_reported": True,
+                },
+            }
+        else:
+            yield {"type": "text_delta", "delta": "Wrapup summary."}
+            yield {
+                "type": "finish",
+                "finish_reason": "stop",
+                "usage": {
+                    "prompt_tokens": 1200,
+                    "completion_tokens": 40,
+                    "cached_tokens": 0,
+                    "cache_metrics_reported": False,
+                },
+            }
+
+    h = AgentHarness(stream_fn=telemetry_stream)
+    monkeypatch.setattr(h, "_project_root", str(tmp_path))
+    monkeypatch.setattr("agent_harness.harness.init_user_booksim", lambda u: "")
+    monkeypatch.setattr("agent_harness.harness.checkpoint_commit", lambda *a, **kw: {})
+
+    task = await h.start_run(
+        message="Check telemetry",
+        session_id=sid,
+        username="tel_user",
+        manager=mgr,
+        chat_db=test_db,
+        busy_sessions=busy,
+    )
+    await task
+
+    trace_path = tmp_path / "logs" / "tel_user" / "TelemetryStudy" / "agent_traces.jsonl"
+    records = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    llm_steps = [r for r in records if r.get("event") == "llm_step"]
+    assert len(llm_steps) == 2
+
+    step1, wrapup = llm_steps
+    assert step1["step"] == 1
+    assert isinstance(step1["ttft_ms"], float)
+    assert step1["message_count"] >= 2
+    assert step1["input_chars"] > 0
+    assert len(step1["prefix_hash"]) == 16
+    assert step1["prompt_tokens"] == 1000
+    assert step1["completion_tokens"] == 50
+    assert step1["cached_tokens"] == 600
+    assert step1["cache_hit_ratio"] == 0.6
+    assert "input_messages" not in step1
+
+    assert wrapup["step"] == "max_steps_wrapup"
+    assert isinstance(wrapup["ttft_ms"], float)
+    assert wrapup["message_count"] > step1["message_count"]
+    assert wrapup["input_chars"] > step1["input_chars"]
+    assert len(wrapup["prefix_hash"]) == 16
+    assert wrapup["prompt_tokens"] == 1200
+    assert wrapup["completion_tokens"] == 40
+    assert wrapup["cached_tokens"] == 0
+    assert wrapup["cache_hit_ratio"] is None
+    assert "input_messages" not in wrapup
+
+    # Opt-in full prompt tracing includes input_messages
+    monkeypatch.setenv("INOCSIM_TRACE_FULL_PROMPTS", "1")
+    sid2 = "sess-tel-full"
+    test_db.create_session(sid2, user_id, title="TelemetryFull")
+    mgr2 = _DummyManager(test_db, client_id=f"tel_user:{sid2}")
+    t2 = await h.start_run(
+        message="Check full trace",
+        session_id=sid2,
+        username="tel_user",
+        manager=mgr2,
+        chat_db=test_db,
+        busy_sessions=busy,
+    )
+    await t2
+    trace_full = tmp_path / "logs" / "tel_user" / "TelemetryFull" / "agent_traces.jsonl"
+    full_steps = [
+        json.loads(line)
+        for line in trace_full.read_text(encoding="utf-8").splitlines()
+        if line.strip() and json.loads(line).get("event") == "llm_step"
+    ]
+    assert all("input_messages" in s for s in full_steps)
+
 
 

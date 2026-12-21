@@ -423,6 +423,7 @@ def _normalize_usage(raw_usage: dict[str, Any]) -> dict[str, Any]:
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "cached_tokens": _as_int(cached_raw, 0),
+        "cache_metrics_reported": cached_raw is not None,
         "reasoning_tokens": _as_int(reasoning_raw, 0),
     }
 

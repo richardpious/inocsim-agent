@@ -395,6 +395,7 @@ async def test_usage_normalization_variants(monkeypatch):
     assert u1["input_tokens"] == 1200
     assert u1["output_tokens"] == 350
     assert u1["cached_tokens"] == 800
+    assert u1["cache_metrics_reported"] is True
     assert u1["reasoning_tokens"] == 200
     assert u1["prompt_tokens"] == 1200
     assert u1["completion_tokens"] == 350

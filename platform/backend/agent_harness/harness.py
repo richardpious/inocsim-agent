@@ -3,6 +3,7 @@
 import asyncio
 from datetime import datetime, timezone
 import glob
+import hashlib
 import json
 import logging
 import os
@@ -33,11 +34,17 @@ logger = logging.getLogger("AgentHarness")
 MAX_AGENT_STEPS = 70
 MAX_HISTORY_CHARS = 100_000
 MAX_CONTEXT_CHARS = 140_000
-RECENT_TOOL_HISTORY_TURNS = 2
-RECENT_TOOL_RESULT_CHARS = 600
-OLDER_TOOL_RESULT_CHARS = 150
+COMPACTION_LOW_WATER_RATIO = 0.75
+TOOL_HISTORY_RESULT_CHARS = 360
+TOOL_HISTORY_ARG_CHARS = 100
 _BULKY_TOOL_ARGS = frozenset({"content", "old_text", "new_text"})
-_OLDER_SIM_METRICS = ("packet_latency_avg", "accepted_packet_rate", "total_cycles")
+_KEY_SIM_METRICS = (
+    "packet_latency_avg",
+    "accepted_packet_rate",
+    "injected_packet_rate",
+    "hops_avg",
+    "total_cycles",
+)
 _MAX_STEPS_WRAPUP_PROMPT = (
     "You have reached the maximum tool-call step limit for this turn. "
     "No more tools are available right now. Briefly summarize the progress made so far "
@@ -95,6 +102,67 @@ def _is_context_length_error(exc: ProviderError) -> bool:
         return True
     msg = f"{getattr(exc, 'message', '') or ''} {exc}".lower()
     return any(marker in msg for marker in _CONTEXT_OVERFLOW_INDICATORS)
+
+
+def _extract_cache_metrics(usage: dict[str, Any] | None) -> dict[str, Any]:
+    """Extract normalized token and prompt-cache telemetry from a provider usage dict."""
+    if not isinstance(usage, dict):
+        return {
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "cached_tokens": None,
+            "cache_hit_ratio": None,
+        }
+
+    prompt_tokens = usage.get("prompt_tokens")
+    if prompt_tokens is None:
+        prompt_tokens = usage.get("input_tokens")
+    completion_tokens = usage.get("completion_tokens")
+    if completion_tokens is None:
+        completion_tokens = usage.get("output_tokens")
+
+    prompt_details = usage.get("prompt_tokens_details")
+    cached_tokens: Any = None
+    if isinstance(prompt_details, dict) and prompt_details.get("cached_tokens") is not None:
+        cached_tokens = prompt_details.get("cached_tokens")
+    elif usage.get("cached_tokens") is not None:
+        cached_tokens = usage.get("cached_tokens")
+    elif usage.get("prompt_cache_hit_tokens") is not None:
+        cached_tokens = usage.get("prompt_cache_hit_tokens")
+
+    def _is_num(val: Any) -> bool:
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+    if usage.get("cache_metrics_reported") is False:
+        cache_hit_ratio = None
+    elif _is_num(cached_tokens) and _is_num(prompt_tokens) and prompt_tokens > 0:
+        cache_hit_ratio = round(cached_tokens / prompt_tokens, 4)
+    else:
+        cache_hit_ratio = None
+
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "cached_tokens": cached_tokens,
+        "cache_hit_ratio": cache_hit_ratio,
+    }
+
+
+def _hash_messages_prefix(messages: list[dict[str, Any]]) -> str:
+    """Return a short SHA-256 hex digest of the message prefix (excluding the final message)."""
+    prefix = messages[:-1] if len(messages) > 1 else messages
+    canonical = json.dumps(prefix, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def _snapshot_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return a trace-safe copy of messages with system prompt content truncated."""
+    return [
+        {k: v for k, v in m.items() if k != "content"} | {"content": str(m.get("content") or "")[:2000]}
+        if m.get("role") == "system"
+        else m
+        for m in messages
+    ]
 
 
 class AgentHarness:
@@ -206,7 +274,11 @@ class AgentHarness:
 
     @classmethod
     def _compact_messages_for_step(
-        cls, messages: list[dict[str, Any]], max_chars: int = MAX_CONTEXT_CHARS
+        cls,
+        messages: list[dict[str, Any]],
+        max_chars: int = MAX_CONTEXT_CHARS,
+        *,
+        target_chars: int | None = None,
     ) -> list[dict[str, Any]]:
         """Bound total context chars without ever splitting tool_calls from tool results."""
         if not messages:
@@ -214,6 +286,13 @@ class AgentHarness:
         total = sum(cls._message_char_len(m) for m in messages)
         if total <= max_chars:
             return messages
+
+        if target_chars is not None:
+            goal_chars = target_chars
+        elif max_chars == MAX_CONTEXT_CHARS:
+            goal_chars = int(max_chars * COMPACTION_LOW_WATER_RATIO)
+        else:
+            goal_chars = max_chars
 
         system_msg = messages[0] if messages[0].get("role") == "system" else None
         body = list(messages[1:] if system_msg is not None else messages)
@@ -225,7 +304,7 @@ class AgentHarness:
                 anchor_idx = idx
 
         # 1. Drop oldest prior-turn messages before anchor_idx, maintaining user-first alternation
-        while anchor_idx > 0 and total > max_chars:
+        while anchor_idx > 0 and total > goal_chars:
             removed = body.pop(0)
             total -= cls._message_char_len(removed)
             anchor_idx -= 1
@@ -257,7 +336,7 @@ class AgentHarness:
                 i += 1
 
         # 2a. If still over budget, strip reasoning_content from older step blocks in tail
-        if total > max_chars and len(blocks) > 1:
+        if total > goal_chars and len(blocks) > 1:
             for idx in range(len(blocks) - 1):
                 new_block: list[dict[str, Any]] = []
                 for m in blocks[idx]:
@@ -271,22 +350,22 @@ class AgentHarness:
                 blocks[idx] = new_block
 
         # 2b. Drop oldest completed step blocks while keeping at least the most recent block
-        while len(blocks) > 1 and total > max_chars:
+        while len(blocks) > 1 and total > goal_chars:
             dropped_block = blocks.pop(0)
             total -= sum(cls._message_char_len(m) for m in dropped_block)
 
         # 3. Last resort: strip remaining reasoning_content and truncate bulky tool outputs
-        if total > max_chars and blocks:
+        if total > goal_chars and blocks:
             new_block = []
             for m in blocks[0]:
-                if total > max_chars and m.get("role") == "assistant" and m.get("reasoning_content"):
+                if total > goal_chars and m.get("role") == "assistant" and m.get("reasoning_content"):
                     rc_len = len(str(m.get("reasoning_content")))
                     m = {k: v for k, v in m.items() if k != "reasoning_content"}
                     total -= rc_len
-                if total > max_chars and m.get("role") == "tool":
+                if total > goal_chars and m.get("role") == "tool":
                     old_content = str(m.get("content") or "")
                     if len(old_content) > _MIN_TOOL_CONTENT_CHARS + len(_COMPACT_SUFFIX):
-                        excess = total - max_chars
+                        excess = total - goal_chars
                         keep = max(
                             _MIN_TOOL_CONTENT_CHARS,
                             len(old_content) - excess - len(_COMPACT_SUFFIX),
@@ -334,9 +413,11 @@ class AgentHarness:
         is_error: bool,
         status: str,
         *,
-        recent: bool,
+        recent: bool = True,
     ) -> str:
-        limit = RECENT_TOOL_RESULT_CHARS if recent else OLDER_TOOL_RESULT_CHARS
+        """Format a deterministic, age-independent digest for a persisted tool result."""
+        del recent  # kept for backwards compatibility; digests are immutable across turns
+        limit = TOOL_HISTORY_RESULT_CHARS
         if status == "running":
             return "interrupted"
 
@@ -356,7 +437,7 @@ class AgentHarness:
         if failed:
             if isinstance(parsed, dict) and parsed.get("error"):
                 err = str(parsed["error"])
-                if recent and parsed.get("log_snippet"):
+                if parsed.get("log_snippet"):
                     snip = cls._collapse_preview(str(parsed["log_snippet"]), max(120, limit // 2))
                     return cls._collapse_preview(f"error: {err} | log: {snip}", limit)
                 return cls._collapse_preview(f"error: {err}", limit)
@@ -364,21 +445,17 @@ class AgentHarness:
 
         if name == "run_simulation" and isinstance(parsed, dict):
             parts = ["ok"]
-            keys = ("run_directory", "config_file", "vcd_file") if recent else ("run_directory", "vcd_file")
-            for key in keys:
+            for key in ("run_directory", "config_file", "vcd_file"):
                 if parsed.get(key):
                     parts.append(f"{key}={parsed[key]}")
             metrics = parsed.get("metrics")
             if isinstance(metrics, dict) and metrics:
-                if recent:
-                    m_str = ", ".join(f"{k}={v}" for k, v in metrics.items())
-                else:
-                    m_str = ", ".join(
-                        f"{k}={metrics[k]}" for k in _OLDER_SIM_METRICS if k in metrics
-                    )
+                ordered_keys = [k for k in _KEY_SIM_METRICS if k in metrics]
+                extra_keys = [k for k in metrics if k not in _KEY_SIM_METRICS]
+                m_str = ", ".join(f"{k}={metrics[k]}" for k in (*ordered_keys, *extra_keys))
                 if m_str:
                     parts.append(m_str)
-            return cls._collapse_preview(" | ".join(parts), limit if recent else max(limit, 260))
+            return cls._collapse_preview(" | ".join(parts), limit)
 
         if name in {"write_file", "edit_file"} and isinstance(parsed, dict):
             parts = ["ok"]
@@ -405,7 +482,8 @@ class AgentHarness:
         return cls._collapse_preview(raw_str, limit)
 
     @classmethod
-    def _summarize_tool_row(cls, raw_message: str, *, recent: bool) -> str | None:
+    def _summarize_tool_row(cls, raw_message: str, *, recent: bool = True) -> str | None:
+        del recent  # kept for backwards compatibility; digests are immutable across turns
         try:
             obj = json.loads(raw_message)
         except Exception:
@@ -414,14 +492,11 @@ class AgentHarness:
             return None
         name = str(obj.get("name") or obj.get("title") or "tool")
         args = obj.get("meta") if obj.get("meta") is not None else obj.get("args")
-        max_arg_chars = 160 if recent else 80
-        args_str = cls._format_tool_args(args, max_arg_chars)
+        args_str = cls._format_tool_args(args, TOOL_HISTORY_ARG_CHARS)
         is_error = bool(obj.get("isError"))
         status = str(obj.get("status") or ("failed" if is_error else "completed"))
         result_raw = obj.get("result")
-        digest = cls._format_tool_result_digest(
-            name, result_raw, is_error, status, recent=recent
-        )
+        digest = cls._format_tool_result_digest(name, result_raw, is_error, status)
         return f"- {name}({args_str}) -> {digest}"
 
     def _build_messages(
@@ -481,18 +556,14 @@ class AgentHarness:
             else:
                 raw_turns.append({"role": "user", "content": user_message, "tools": []})
 
-        asst_indices = [i for i, t in enumerate(raw_turns) if t["role"] == "assistant"]
-        recent_indices = set(asst_indices[-RECENT_TOOL_HISTORY_TURNS:])
-
         turns: list[dict] = []
-        for i, t in enumerate(raw_turns):
+        for t in raw_turns:
             content = t["content"]
             if t["role"] == "assistant" and t["tools"]:
-                is_recent = i in recent_indices
                 lines = [
                     line
                     for raw_tool in t["tools"]
-                    if (line := self._summarize_tool_row(raw_tool, recent=is_recent))
+                    if (line := self._summarize_tool_row(raw_tool))
                 ]
                 if lines:
                     header = "[Previous turn actions (internal context; do not name tools to the user)]"
@@ -502,21 +573,23 @@ class AgentHarness:
                     continue
             turns.append({"role": t["role"], "content": content})
 
-        # Trim oldest turns if total history exceeds character budget (always keep latest user turn)
+        # Trim oldest turns if total history exceeds high-water budget, dropping to low-water target
         history_budget = min(MAX_HISTORY_CHARS, max(20_000, MAX_CONTEXT_CHARS - len(system_prompt)))
         total_chars = sum(len(t["content"]) for t in turns)
-        while len(turns) > 1 and total_chars > history_budget:
-            removed = turns.pop(0)
-            total_chars -= len(removed["content"])
+        if total_chars > history_budget:
+            target_chars = int(history_budget * COMPACTION_LOW_WATER_RATIO)
+            while len(turns) > 1 and total_chars > target_chars:
+                removed = turns.pop(0)
+                total_chars -= len(removed["content"])
 
         # Ensure conversation starts with a user message after trimming
         while len(turns) > 1 and turns[0]["role"] == "assistant":
             turns.pop(0)
 
-        if session_context and turns and turns[0]["role"] == "user":
-            turns[0] = {
+        if session_context and turns and turns[-1]["role"] == "user":
+            turns[-1] = {
                 "role": "user",
-                "content": f"{session_context}\n\n{turns[0]['content']}",
+                "content": f"{session_context}\n\n{turns[-1]['content']}",
             }
 
         return [{"role": "system", "content": system_prompt}, *turns]
@@ -768,14 +841,12 @@ class AgentHarness:
 
                         steps_run = step
                         messages = self._compact_messages_for_step(messages)
+                        trace_full_prompts = os.environ.get("INOCSIM_TRACE_FULL_PROMPTS") == "1"
                         overflow_retries = 0
                         while True:
-                            input_snapshot = [
-                                {k: v for k, v in m.items() if k != "content"} | {"content": str(m.get("content") or "")[:2000]}
-                                if m.get("role") == "system"
-                                else m
-                                for m in messages
-                            ]
+                            input_snapshot = _snapshot_messages(messages) if trace_full_prompts else None
+                            input_chars = sum(self._message_char_len(m) for m in messages)
+                            prefix_hash = _hash_messages_prefix(messages)
                             thinking_buf = ""
                             text_buf = ""
                             tool_calls: list[dict] = []
@@ -783,6 +854,7 @@ class AgentHarness:
                             usage = None
                             truncated_tool_calls = False
                             emitted_output = False
+                            first_token_t: float | None = None
                             thinking_item_id = f"step-{step}-{uuid.uuid4().hex[:6]}"
                             llm_t0 = time.monotonic()
 
@@ -797,6 +869,8 @@ class AgentHarness:
                                     if etype == "thinking_delta":
                                         delta = evt.get("delta", "")
                                         if delta:
+                                            if first_token_t is None:
+                                                first_token_t = time.monotonic()
                                             emitted_output = True
                                             thinking_buf += delta
                                             if manager:
@@ -812,6 +886,8 @@ class AgentHarness:
                                     elif etype == "text_delta":
                                         delta = evt.get("delta", "")
                                         if delta:
+                                            if first_token_t is None:
+                                                first_token_t = time.monotonic()
                                             emitted_output = True
                                             text_buf += delta
                                             if manager:
@@ -821,6 +897,8 @@ class AgentHarness:
                                                 )
                                     elif etype == "tool_calls":
                                         tool_calls = evt.get("calls") or []
+                                        if tool_calls and first_token_t is None:
+                                            first_token_t = time.monotonic()
                                     elif etype == "finish":
                                         finish_reason = evt.get("finish_reason")
                                         usage = evt.get("usage")
@@ -875,21 +953,33 @@ class AgentHarness:
                                 continue
 
                         llm_ms = round((time.monotonic() - llm_t0) * 1000, 2)
+                        ttft_ms = (
+                            round((first_token_t - llm_t0) * 1000, 2)
+                            if first_token_t is not None
+                            else None
+                        )
+                        llm_trace: dict[str, Any] = {
+                            "event": "llm_step",
+                            "turn_id": turn_id,
+                            "step": step,
+                            "llm_duration_ms": llm_ms,
+                            "ttft_ms": ttft_ms,
+                            "message_count": len(messages),
+                            "input_chars": input_chars,
+                            "prefix_hash": prefix_hash,
+                            "finish_reason": finish_reason,
+                            "usage": usage,
+                            **_extract_cache_metrics(usage),
+                            "thinking_chars": len(thinking_buf),
+                            "text_chars": len(text_buf),
+                            "tool_calls": tool_calls,
+                        }
+                        if trace_full_prompts:
+                            llm_trace["input_messages"] = input_snapshot
                         await self._append_trace_async(
                             username,
                             session_title,
-                            {
-                                "event": "llm_step",
-                                "turn_id": turn_id,
-                                "step": step,
-                                "llm_duration_ms": llm_ms,
-                                "finish_reason": finish_reason,
-                                "usage": usage,
-                                "thinking_chars": len(thinking_buf),
-                                "text_chars": len(text_buf),
-                                "tool_calls": tool_calls,
-                                "input_messages": input_snapshot,
-                            },
+                            llm_trace,
                             session_id,
                         )
 
@@ -1104,10 +1194,15 @@ class AgentHarness:
                                 *messages,
                                 {"role": "user", "content": _MAX_STEPS_WRAPUP_PROMPT},
                             ])
+                            trace_full_prompts = os.environ.get("INOCSIM_TRACE_FULL_PROMPTS") == "1"
+                            wrapup_snapshot = _snapshot_messages(wrapup_messages) if trace_full_prompts else None
+                            wrapup_input_chars = sum(self._message_char_len(m) for m in wrapup_messages)
+                            wrapup_prefix_hash = _hash_messages_prefix(wrapup_messages)
                             wrapup_thinking = ""
                             wrapup_text = ""
                             wrapup_finish = None
                             wrapup_usage = None
+                            wrapup_first_token_t: float | None = None
                             wrapup_item_id = f"step-wrapup-{uuid.uuid4().hex[:6]}"
                             wrapup_t0 = time.monotonic()
                             try:
@@ -1121,6 +1216,8 @@ class AgentHarness:
                                     if etype == "thinking_delta":
                                         delta = evt.get("delta", "")
                                         if delta:
+                                            if wrapup_first_token_t is None:
+                                                wrapup_first_token_t = time.monotonic()
                                             wrapup_thinking += delta
                                             if manager:
                                                 await manager.send_personal_message(
@@ -1135,30 +1232,48 @@ class AgentHarness:
                                     elif etype == "text_delta":
                                         delta = evt.get("delta", "")
                                         if delta:
+                                            if wrapup_first_token_t is None:
+                                                wrapup_first_token_t = time.monotonic()
                                             wrapup_text += delta
                                             if manager:
                                                 await manager.send_personal_message(
                                                     {"type": "chunk", "message": delta, "replace": False},
                                                     compound_key,
                                                 )
+                                    elif etype == "tool_calls":
+                                        if evt.get("calls") and wrapup_first_token_t is None:
+                                            wrapup_first_token_t = time.monotonic()
                                     elif etype == "finish":
                                         wrapup_finish = evt.get("finish_reason")
                                         wrapup_usage = evt.get("usage")
                                 await self._persist_thinking_async(chat_db, session_id, wrapup_thinking)
+                                wrapup_ttft_ms = (
+                                    round((wrapup_first_token_t - wrapup_t0) * 1000, 2)
+                                    if wrapup_first_token_t is not None
+                                    else None
+                                )
+                                wrapup_trace: dict[str, Any] = {
+                                    "event": "llm_step",
+                                    "turn_id": turn_id,
+                                    "step": "max_steps_wrapup",
+                                    "llm_duration_ms": round((time.monotonic() - wrapup_t0) * 1000, 2),
+                                    "ttft_ms": wrapup_ttft_ms,
+                                    "message_count": len(wrapup_messages),
+                                    "input_chars": wrapup_input_chars,
+                                    "prefix_hash": wrapup_prefix_hash,
+                                    "finish_reason": wrapup_finish,
+                                    "usage": wrapup_usage,
+                                    **_extract_cache_metrics(wrapup_usage),
+                                    "thinking_chars": len(wrapup_thinking),
+                                    "text_chars": len(wrapup_text),
+                                    "tool_calls": [],
+                                }
+                                if trace_full_prompts:
+                                    wrapup_trace["input_messages"] = wrapup_snapshot
                                 await self._append_trace_async(
                                     username,
                                     session_title,
-                                    {
-                                        "event": "llm_step",
-                                        "turn_id": turn_id,
-                                        "step": "max_steps_wrapup",
-                                        "llm_duration_ms": round((time.monotonic() - wrapup_t0) * 1000, 2),
-                                        "finish_reason": wrapup_finish,
-                                        "usage": wrapup_usage,
-                                        "thinking_chars": len(wrapup_thinking),
-                                        "text_chars": len(wrapup_text),
-                                        "tool_calls": [],
-                                    },
+                                    wrapup_trace,
                                     session_id,
                                 )
                                 cleaned_wrapup = wrapup_text.strip()
