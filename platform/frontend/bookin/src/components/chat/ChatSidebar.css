@@ -139,6 +139,14 @@
 }
 
 /* ── Messages & Bubbles ───────────────────────────── */
+.messages-container {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .messages {
   flex: 1;
   overflow-y: auto;
@@ -146,6 +154,33 @@
   display: flex;
   flex-direction: column;
   gap: 1.5rem;
+}
+
+.scroll-to-bottom-btn {
+  position: absolute;
+  bottom: 12px;
+  left: 0;
+  right: 0;
+  margin: 0 auto;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background-color: #292929;
+  color: #e0e0e0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+  z-index: 5;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.scroll-to-bottom-btn:hover {
+  background-color: #363636;
+  border-color: rgba(255, 255, 255, 0.25);
+  color: #ffffff;
 }
 
 .message-row {

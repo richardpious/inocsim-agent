@@ -8,7 +8,6 @@ export const useChatManagement = (sessionId, handleOpenFilePreview, handleSilent
   const [isLoading, setIsLoading] = useState(false);
   const [isConnecting, setIsConnecting] = useState(true);
   const [socket, setSocket] = useState(null);
-  const messagesEndRef = useRef(null);
   const handleOpenFilePreviewRef = useRef(handleOpenFilePreview);
   const handleSilentFileUpdateRef = useRef(handleSilentFileUpdate);
   const handleGitStatusChangedRef = useRef(handleGitStatusChanged);
@@ -38,12 +37,6 @@ export const useChatManagement = (sessionId, handleOpenFilePreview, handleSilent
     };
     loadHistory();
   }, [sessionId, token]);
-
-  useEffect(() => {
-    if (messagesEndRef.current) {
-      messagesEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'end' });
-    }
-  }, [messages, sessionId]);
 
   useEffect(() => {
     if (!sessionId || !token) {
@@ -226,5 +219,5 @@ export const useChatManagement = (sessionId, handleOpenFilePreview, handleSilent
     }
   };
 
-  return { messages, isLoading, isConnecting, handleSend, handleAbort, setMessages, messagesEndRef };
+  return { messages, isLoading, isConnecting, handleSend, handleAbort, setMessages };
 };

@@ -260,7 +260,7 @@ function App() {
     setTraceNavRequest({ ...payload, nonce: Date.now() + Math.random() });
   }, [handleOpenFilePreview]);
 
-  const { messages, isLoading, isConnecting, handleSend, handleAbort, setMessages, messagesEndRef } = useChatManagement(
+  const { messages, isLoading, isConnecting, handleSend, handleAbort, setMessages } = useChatManagement(
     sessionId,
     handleOpenFilePreview,
     handleSilentFileUpdate,
@@ -399,7 +399,6 @@ function App() {
           isConnecting={isConnecting}
           onSend={handleSend}
           onAbort={handleAbort}
-          messagesEndRef={messagesEndRef}
           sessionId={sessionId}
           chatInputRef={chatInputRef}
           collapsed={rightCollapsed}
