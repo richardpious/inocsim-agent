@@ -860,10 +860,10 @@ export const NetworkVisualizer = ({ filePath, leftCollapsed, onToggleLeftSidebar
 
         x = c1.x + dx * progress + offsetX;
         y = c1.y + dy * progress + offsetY;
-        sx = c1.x + dx * 0.20 + offsetX;
-        sy = c1.y + dy * 0.20 + offsetY;
-        ex = c1.x + dx * 0.80 + offsetX;
-        ey = c1.y + dy * 0.80 + offsetY;
+        sx = c1.x + offsetX;
+        sy = c1.y + offsetY;
+        ex = c2.x + offsetX;
+        ey = c2.y + offsetY;
         angle = Math.atan2(dy, dx) * (180 / Math.PI);
       } else {
         return;
@@ -1252,6 +1252,80 @@ export const NetworkVisualizer = ({ filePath, leftCollapsed, onToggleLeftSidebar
                 </g>
               )}
 
+              {/* Flit Dots moving on canvas (rendered beneath routers so they clip cleanly at router edges) */}
+              {flitsOnCanvas.map(flit => {
+                const isInsideRouter = (flit.bufferedCycles && flit.bufferedCycles > 0) ||
+                  (flit.type === 'router' && flit.from === flit.to) ||
+                  routers.some(r => Math.abs(flit.cx - r.x) <= 32 && Math.abs(flit.cy - r.y) <= 32);
+
+                // Hide flit dots inside routers so they don't clutter router labels or VC occupancy displays
+                if (isInsideRouter) {
+                  return null;
+                }
+
+                const isFlitSelected = selectedFlit?.flit === flit.flit && (selectedFlit?.pkt == null || flit.pkt == null || selectedFlit?.pkt === flit.pkt);
+                const flitColor = getFlitColor(flit);
+
+                return (
+                  <g
+                    key={isPlaying ? `${flit.key}-${currentCycle}` : flit.key}
+                    className={isPlaying ? 'flit-glide' : undefined}
+                    style={{
+                      opacity: flit.opacity,
+                      '--flit-sx': `${flit.sx}px`,
+                      '--flit-sy': `${flit.sy}px`,
+                      '--flit-ex': `${flit.ex}px`,
+                      '--flit-ey': `${flit.ey}px`,
+                      '--flit-dur': `${playbackIntervalMs}ms`,
+                      transform: isPlaying ? undefined : `translate(${flit.cx}px, ${flit.cy}px)`,
+                    }}
+                  >
+                    {isFlitSelected && (
+                      <circle
+                        cx={0}
+                        cy={0}
+                        r={18}
+                        className="flit-selected-ring"
+                        style={{ transform: `scale(${1 / transform.scale})` }}
+                      />
+                    )}
+
+                    <g style={{
+                      transform: `rotate(${flit.angle || 0}deg) scale(${1 / transform.scale})`
+                    }}
+                      onMouseEnter={(e) => {
+                        setHoveredFlit(flit);
+                        updateTooltipPos(e);
+                      }}
+                      onMouseMove={updateTooltipPos}
+                      onMouseLeave={() => setHoveredFlit(null)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedFlit(isFlitSelected ? null : flit);
+                      }}
+                    >
+                      <circle
+                        cx={0}
+                        cy={0}
+                        r={6}
+                        fill={flitColor}
+                        className={`flit-dot ${flit.head ? 'flit-dot-head' : ''} ${flit.tail ? 'flit-dot-tail' : ''} ${isFlitSelected ? 'flit-dot-selected' : ''}`}
+                      />
+                      {/* Minimal Directional Indicator */}
+                      {(flit.angle !== undefined || flit.type === 'inject') && (
+                        <path
+                          d="M 3 -3 L 7 0 L 3 3 Z"
+                          fill="#fff"
+                          opacity={0.8}
+                          style={{ pointerEvents: 'none' }}
+                          transform={flit.head ? "translate(3,0)" : "translate(1,0)"}
+                        />
+                      )}
+                    </g>
+                  </g>
+                );
+              })}
+
               {/* Routers */}
               {routers.map(r => {
                 const isHovered = hoveredRouter === r.id;
@@ -1336,6 +1410,18 @@ export const NetworkVisualizer = ({ filePath, leftCollapsed, onToggleLeftSidebar
                           {/* Connection line from PE to Router */}
                           <line x1={8} y1={8} x2={28} y2={28} stroke="#475569" strokeWidth={0.8} strokeOpacity={0.6} strokeDasharray="1,1" />
                         </g>
+
+                        {/* Opaque backing rect so flits sliding underneath never show through translucent fills */}
+                        <rect
+                          x={-routerSize / 2}
+                          y={-routerSize / 2}
+                          width={routerSize}
+                          height={routerSize}
+                          rx={8}
+                          ry={8}
+                          fill="#0a0a0a"
+                          style={{ pointerEvents: 'none' }}
+                        />
 
                         {/* Outer shadow/highlight rect */}
                         <rect
@@ -1436,80 +1522,6 @@ export const NetworkVisualizer = ({ filePath, leftCollapsed, onToggleLeftSidebar
                         })()}
                       </>
                     )}
-                  </g>
-                );
-              })}
-
-              {/* Flit Dots moving on canvas */}
-              {flitsOnCanvas.map(flit => {
-                const isInsideRouter = (flit.bufferedCycles && flit.bufferedCycles > 0) ||
-                  (flit.type === 'router' && flit.from === flit.to) ||
-                  routers.some(r => Math.abs(flit.cx - r.x) <= 32 && Math.abs(flit.cy - r.y) <= 32);
-
-                // Hide flit dots inside routers so they don't clutter router labels or VC occupancy displays
-                if (isInsideRouter) {
-                  return null;
-                }
-
-                const isFlitSelected = selectedFlit?.flit === flit.flit && (selectedFlit?.pkt == null || flit.pkt == null || selectedFlit?.pkt === flit.pkt);
-                const flitColor = getFlitColor(flit);
-
-                return (
-                  <g
-                    key={isPlaying ? `${flit.key}-${currentCycle}` : flit.key}
-                    className={isPlaying ? 'flit-glide' : undefined}
-                    style={{
-                      opacity: flit.opacity,
-                      '--flit-sx': `${flit.sx}px`,
-                      '--flit-sy': `${flit.sy}px`,
-                      '--flit-ex': `${flit.ex}px`,
-                      '--flit-ey': `${flit.ey}px`,
-                      '--flit-dur': `${playbackIntervalMs}ms`,
-                      transform: isPlaying ? undefined : `translate(${flit.cx}px, ${flit.cy}px)`,
-                    }}
-                  >
-                    {isFlitSelected && (
-                      <circle
-                        cx={0}
-                        cy={0}
-                        r={18}
-                        className="flit-selected-ring"
-                        style={{ transform: `scale(${1 / transform.scale})` }}
-                      />
-                    )}
-
-                    <g style={{
-                      transform: `rotate(${flit.angle || 0}deg) scale(${1 / transform.scale})`
-                    }}
-                      onMouseEnter={(e) => {
-                        setHoveredFlit(flit);
-                        updateTooltipPos(e);
-                      }}
-                      onMouseMove={updateTooltipPos}
-                      onMouseLeave={() => setHoveredFlit(null)}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setSelectedFlit(isFlitSelected ? null : flit);
-                      }}
-                    >
-                      <circle
-                        cx={0}
-                        cy={0}
-                        r={6}
-                        fill={flitColor}
-                        className={`flit-dot ${flit.head ? 'flit-dot-head' : ''} ${flit.tail ? 'flit-dot-tail' : ''} ${isFlitSelected ? 'flit-dot-selected' : ''}`}
-                      />
-                      {/* Minimal Directional Indicator */}
-                      {(flit.angle !== undefined || flit.type === 'inject') && (
-                        <path
-                          d="M 3 -3 L 7 0 L 3 3 Z"
-                          fill="#fff"
-                          opacity={0.8}
-                          style={{ pointerEvents: 'none' }}
-                          transform={flit.head ? "translate(3,0)" : "translate(1,0)"}
-                        />
-                      )}
-                    </g>
                   </g>
                 );
               })}
