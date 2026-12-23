@@ -75,7 +75,7 @@ function App() {
   }, []);
 
   const { leftWidth, rightWidth, isResizingLeft, isResizingRight, startResizing, leftCollapsed, rightCollapsed, toggleLeftCollapsed, collapseLeft, toggleRightCollapsed, forceCollapseBoth, forceExpandBoth } = useResizer();
-  const { openFiles, activeFile, fileContents, dirtyFiles, hasUnreadLogs, clearUnreadLogs, handleFileClick, handleOpenFilePreview, openLogsTab, handleSilentFileUpdate, handleCloseFile, handleUpdateFileContent, handleEditContent, reloadBooksimOpenFiles, setActiveFile, clearFilesState } = useFileManagement();
+  const { openFiles, activeFile, fileContents, dirtyFiles, hasUnreadLogs, clearUnreadLogs, handleFileClick, handleOpenFilePreview, openLogsTab, handleSilentFileUpdate, handleCloseFile, handleReorderFiles, handleUpdateFileContent, handleEditContent, reloadBooksimOpenFiles, setActiveFile, clearFilesState } = useFileManagement();
 
   const prevOpenFilesRef = useRef(openFiles);
   useEffect(() => {
@@ -358,6 +358,7 @@ function App() {
           isLoading={isLoading}
           onTabClick={(path) => { setActiveFile(path); setActiveLine(null); }}
           onCloseTab={handleCloseFile}
+          onReorderTabs={handleReorderFiles}
           onUpdateFile={handleUpdateFileContent}
           onEditContent={handleEditContent}
           onFileClick={handleFileClick}

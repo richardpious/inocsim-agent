@@ -30,11 +30,72 @@ const getTabLabel = (path) => {
   return path.split('/').pop();
 };
 
-export const MainContentWindow = ({ openFiles, activeFile, activeLine, fileContents, dirtyFiles, isLoading, onTabClick, onCloseTab, onUpdateFile, onEditContent, onFileClick, onSendMessage, onAddMessage, onToast, leftCollapsed, onToggleLeftSidebar, forceCollapseBoth, forceExpandBoth, sessions, sessionId, editorGetterRef, editorLineGetterRef, logsUpdate, logsExpandRequest, traceNavRequest }) => {
+export const MainContentWindow = ({ openFiles, activeFile, activeLine, fileContents, dirtyFiles, isLoading, onTabClick, onCloseTab, onReorderTabs, onUpdateFile, onEditContent, onFileClick, onSendMessage, onAddMessage, onToast, leftCollapsed, onToggleLeftSidebar, forceCollapseBoth, forceExpandBoth, sessions, sessionId, editorGetterRef, editorLineGetterRef, logsUpdate, logsExpandRequest, traceNavRequest }) => {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [vizStates, setVizStates] = useState({});
   const [waveStates, setWaveStates] = useState({});
+  const [draggedTab, setDraggedTab] = useState(null);
+  const [dropIndicator, setDropIndicator] = useState(null);
   const getEditorValueRef = useRef(null);
+
+  const clearDragState = () => {
+    setDraggedTab(null);
+    setDropIndicator(null);
+  };
+
+  const handleTabDragStart = (e, path) => {
+    setDraggedTab(path);
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', path);
+  };
+
+  const handleTabDragOver = (e, path, index) => {
+    if (!draggedTab) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'move';
+    if (draggedTab === path) {
+      setDropIndicator(null);
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const position = e.clientX - rect.left < rect.width / 2 ? 'left' : 'right';
+    const targetIndex = position === 'left' ? index : index + 1;
+    const fromIdx = openFiles.indexOf(draggedTab);
+    const insertIdx = fromIdx < targetIndex ? targetIndex - 1 : targetIndex;
+    if (fromIdx === -1 || insertIdx === fromIdx) {
+      setDropIndicator(null);
+      return;
+    }
+    setDropIndicator(prev =>
+      prev?.path === path && prev?.position === position ? prev : { path, position, targetIndex }
+    );
+  };
+
+  const handleTabBarDragOver = (e) => {
+    if (!draggedTab) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    const lastPath = openFiles[openFiles.length - 1];
+    if (lastPath && lastPath !== draggedTab) {
+      setDropIndicator(prev =>
+        prev?.path === lastPath && prev?.position === 'right' && prev?.targetIndex === openFiles.length
+          ? prev
+          : { path: lastPath, position: 'right', targetIndex: openFiles.length }
+      );
+    } else {
+      setDropIndicator(null);
+    }
+  };
+
+  const handleTabDrop = (e) => {
+    if (!draggedTab) return;
+    e.preventDefault();
+    if (dropIndicator && onReorderTabs) {
+      onReorderTabs(draggedTab, dropIndicator.targetIndex);
+    }
+    clearDragState();
+  };
 
   if (openFiles.length === 0) {
     return (
@@ -46,12 +107,32 @@ export const MainContentWindow = ({ openFiles, activeFile, activeLine, fileConte
 
   return (
     <main className="main-content" style={{ height: '100%', width: '100%', display: 'flex', flexDirection: 'column' }}>
-      <div style={{ display: 'flex', background: 'var(--bg-sidebar)', borderBottom: '1px solid var(--border-light)', overflowX: 'auto', flexShrink: 0 }}>
-        {openFiles.map(path => {
+      <div
+        onDragOver={handleTabBarDragOver}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget)) {
+            setDropIndicator(null);
+          }
+        }}
+        onDrop={handleTabDrop}
+        style={{ display: 'flex', background: 'var(--bg-sidebar)', borderBottom: '1px solid var(--border-light)', overflowX: 'auto', flexShrink: 0 }}
+      >
+        {openFiles.map((path, index) => {
           const isDirty = !!dirtyFiles?.[path];
+          const isDragging = draggedTab === path;
+          const indicatorShadow = dropIndicator?.path === path
+            ? (dropIndicator.position === 'left'
+              ? 'inset 2px 0 0 rgba(255, 255, 255, 0.75)'
+              : 'inset -2px 0 0 rgba(255, 255, 255, 0.75)')
+            : 'none';
           return (
             <div
               key={path}
+              draggable
+              onDragStart={(e) => handleTabDragStart(e, path)}
+              onDragOver={(e) => handleTabDragOver(e, path, index)}
+              onDrop={handleTabDrop}
+              onDragEnd={clearDragState}
               onClick={() => onTabClick(path)}
               onAuxClick={(e) => {
                 if (e.button === 1) {
@@ -67,7 +148,12 @@ export const MainContentWindow = ({ openFiles, activeFile, activeLine, fileConte
                 alignItems: 'center',
                 gap: '8px',
                 fontSize: '13px',
-                color: activeFile === path ? 'white' : 'var(--text-secondary)'
+                color: activeFile === path ? 'white' : 'var(--text-secondary)',
+                flexShrink: 0,
+                whiteSpace: 'nowrap',
+                userSelect: 'none',
+                opacity: isDragging ? 0.45 : 1,
+                boxShadow: indicatorShadow
               }}
             >
               {isDirty && <span style={{ color: '#ffcc00', fontSize: '10px' }}>●</span>}

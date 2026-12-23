@@ -303,6 +303,21 @@ export const useFileManagement = () => {
     setActiveFile(tabPath);
   }, []);
 
+  const handleReorderFiles = useCallback((fromPath, targetIndex) => {
+    if (!fromPath) return;
+    setOpenFiles((prev) => {
+      const fromIdx = prev.indexOf(fromPath);
+      if (fromIdx === -1) return prev;
+      const clampedTarget = Math.max(0, Math.min(targetIndex, prev.length));
+      const insertIdx = fromIdx < clampedTarget ? clampedTarget - 1 : clampedTarget;
+      if (insertIdx === fromIdx) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(insertIdx, 0, moved);
+      return next;
+    });
+  }, []);
+
   return {
     openFiles,
     activeFile,
@@ -315,6 +330,7 @@ export const useFileManagement = () => {
     openLogsTab,
     handleSilentFileUpdate,
     handleCloseFile,
+    handleReorderFiles,
     handleUpdateFileContent,
     handleEditContent,
     reloadBooksimOpenFiles,
